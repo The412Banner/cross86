@@ -58,6 +58,23 @@ This is [The412Banner](https://github.com/The412Banner)'s fork of [asLody/cross8
 
 cross86 is by [asLody](https://github.com/asLody) and contributors. Its 80-bit math is based on Berkeley SoftFloat 3e by John R. Hauser (`LICENSE-SoftFloat-3e.txt`).
 
+### Which file to use
+
+Get the files from the [Releases](https://github.com/The412Banner/cross86/releases) page. `<version>` is the release version, for example `0.1.0-5d259ea1`.
+
+| App | File | Steps |
+|---|---|---|
+| Bannerlator | `Cross86-<version>.wcp` | Contents → Install Content, pick the file. Then in the container or shortcut settings choose `Cross86-<version>` as FEXCore Version. For 32-bit games also set 32bit Emulator to FEXCore. |
+| Winlator forks with a FEXCore list (ARM64EC / bionic builds, for example Winlator Cmod bionic) | `Cross86-<version>.wcp` | Install it in Contents (it shows as FEXCore) and pick it as the FEXCore version. If your app only takes a `.zip`, use `Cross86-<version>.zip`, which holds the same files. |
+| Winlator builds with Box64 only (no FEXCore list) | none | These builds have no place for it. |
+| DroidDeck | none yet | DroidDeck only accepts its own FEX package types, so it refuses this `.wcp`. A DroidDeck version has not been built yet. |
+| Other tools or manual install | `cross86-<version>.tzst` | Upstream's own layout with the original file names. |
+| ARM64 Linux (not Android) | `cross86-linux-arm64-<version>.tar.zst` | `loader-linux` runs x86-64 Linux programs. |
+
+- cross86 takes FEX's place for that game. To go back, pick a normal FEXCore version again.
+- The app's FEXCore presets and FEX settings do not change cross86. It reads only its own `CROSS86_*` settings.
+- Each release lists its own test status.
+
 <details>
 <summary><strong>Code study: what cross86 is, how it works, strengths, risks, and how it compares with FEXCore and Box64</strong></summary>
 
