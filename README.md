@@ -49,3 +49,76 @@ LLVM_MINGW_ROOT=/path/to/llvm-mingw PROFILE=release bash scripts/package-winemu-
 ### License
 
 Dual-licensed under **MIT** or **Apache-2.0**.
+
+---
+
+## About this fork
+
+This is [The412Banner](https://github.com/The412Banner)'s fork of [asLody/cross86](https://github.com/asLody/cross86). The translator code is unchanged. The fork adds ready-made builds on the [Releases](https://github.com/The412Banner/cross86/releases) page, including a `.wcp` component for Winlator-style apps (Bannerlator and others) that installs in the FEXCore slot, and a written study of the code.
+
+cross86 is by [asLody](https://github.com/asLody) and contributors. Its 80-bit math is based on Berkeley SoftFloat 3e by John R. Hauser (`LICENSE-SoftFloat-3e.txt`).
+
+<details>
+<summary><strong>Code study: what cross86 is, how it works, strengths, risks, and how it compares with FEXCore and Box64</strong></summary>
+
+This is a summary of a full read of the cross86 source at commit `5d259ea1` (about 290,000 lines of Rust plus about 38,000 lines of assembly and C), done on 12 Dec 2026. FEX and Box64 facts were checked against their code the same day (FEX-2612.1, Box64 v0.4.4 plus its main branch). Findings come from reading the code. This build has not been tested on a device yet.
+
+**What cross86 is**
+
+cross86 turns PC (x86 and x86-64) program code into ARM64 code while the program runs. It does the same job as FEXCore and Box64. It comes as two Windows-side DLLs that plug into Wine in the same place FEX does (64-bit and 32-bit games), and a Linux runner for x86-64 Linux programs. It was developed privately by one author and published on 11 Dec 2026.
+
+**How it works**
+
+1. It decodes game code with the iced-x86 library and groups it into large regions (up to 640 instructions, 256 under Wine). Small helper functions are pasted into their caller.
+2. It translates that into a middle language (an SSA IR, the FEX approach) and cleans it up. The flag clean-up pass is strong. The other passes are local.
+3. It generates ARM64 code with game registers pinned to fixed ARM registers. It needs a chip with LSE atomics.
+4. Translated pieces jump straight to each other. Returns use the chip's own return predictor through a shadow stack, indirect jumps use small inline caches, and indirect calls patch themselves.
+5. When a game faults, exact game state is rebuilt from compact recipes instead of being saved before every risky instruction.
+
+**Strengths**
+
+- Drop-in for FEX in Wine: the 64-bit DLL has the same 20 exports as `libarm64ecfex.dll`, and the 32-bit DLL matches `libwow64fex.dll` minus one optional export. No extra Wine-side library is needed on Android.
+- x87 math is exact 80-bit by default and switches to fast 64-bit code automatically when the game itself asks for 53-bit precision.
+- Memory ordering (TSO) is chosen per access, with automatic relaxing for stack and thread-private data. It also reads Windows volatile metadata.
+- Stop-request checks sit at loop starts.
+- A shared code cache between processes and runs (64-bit Windows side, off by default).
+- A tester that compares random programs against a real x86 processor.
+- No network code, tracking, device-ID reads, licence checks or kill switches were found in what ships. "Telemetry" is a block of local counters, off by default.
+
+**Weak spots and risks**
+
+- No fallback interpreter. An unknown instruction stops translation at that point.
+- No AVX-512, 3DNow!, XOP or 16-bit addressing. No SVE or SME use. 256-bit AVX is done as two halves.
+- Memory for translated code is never freed while a game runs.
+- It guesses some internal Wine syscall numbers from the order of ntdll exports. A patched Wine that changes the order could break it.
+- It sets the Turnip option `tu_override_uncached_as_cache_coherent=true` for every game when hardware TSO is not available. Keep this in mind when comparing drivers or translators.
+- It reports itself as "cross86 Virtual CPU" with a hypervisor flag, which anti-cheat can see.
+- Loops built only from call/return tricks, and very long string copies, do not check for stop requests. It has no special-APC handling of its own.
+- It reads no FEX settings. It has its own config files, `CROSS86_*` variables, four presets (default, performance, compat, strict) and per-game profiles by exe name or Steam ID. A bad config file ends the game.
+- Its real-processor tester only covers the careful mode, not the faster default, and is not part of CI.
+- The 80-bit math comes from Berkeley SoftFloat 3e, but upstream ships no SoftFloat notice. The notice is attached to this fork's releases.
+- The Linux runner targets PC-style ARM Linux. As written it should not start on most Android phones (address-space size, 16 KB pages, blocked system calls), and it has no hand-off to native libraries.
+
+**Compared with FEXCore and Box64**
+
+| | cross86 | FEXCore | Box64 / Box64EC |
+|---|---|---|---|
+| Language, licence | Rust, MIT or Apache-2.0 | C++, MIT | C, MIT |
+| Public age | Days, one author | Since 2020 | Since 2020. Box64EC about 3 months, no release yet |
+| Design | Middle language plus passes | Middle language plus passes | Direct translation |
+| Memory ordering default | Strict, with smart relaxing | Strict | Weak, per-game profiles |
+| x87 math | Exact, automatic fast mode | Exact, manual fast switch | Fast only |
+| AVX / AVX2 | Yes, two NEON halves | Yes, can use SVE 256 | Yes, two NEON halves |
+| AVX-512 | No | No | No |
+| Saved code cache | Yes, off by default (64-bit Windows side) | Yes, opt-in | Linux side only |
+| Wine 64-bit and 32-bit DLLs | Yes, FEX-compatible | Yes | Yes (64-bit one is new) |
+| Native library hand-off | None | Thunks | 282 wrapped libraries |
+
+**What it could be used for**
+
+- An optional translator next to FEX in Winlator-style apps, using the `.wcp` package here.
+- Per-game profiles shipped with an app.
+- A saved code cache to cut first-run stutter. The cache service file from the `.tzst` must sit next to the DLL for this.
+- The licence allows patching and bundling.
+
+</details>
