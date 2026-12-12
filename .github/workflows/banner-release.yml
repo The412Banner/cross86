@@ -5,6 +5,12 @@ name: Banner release
 # publish them as a GitHub release.
 
 on:
+  # A push of this file to the release branch = dry run (artifacts only).
+  push:
+    branches: [ "feat/banner-release" ]
+    paths: [ ".github/workflows/banner-release.yml" ]
+    # A pushed tag cross86-* publishes that tag; a name with "-pre" is a prerelease.
+    tags: [ "cross86-*" ]
   workflow_dispatch:
     inputs:
       release_tag:
@@ -205,7 +211,7 @@ jobs:
 
   release:
     needs: [meta, winemu, linux]
-    if: inputs.release_tag != ''
+    if: inputs.release_tag != '' || startsWith(github.ref, 'refs/tags/cross86-')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -230,12 +236,19 @@ jobs:
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.release_tag }}
+          INPUT_TAG: ${{ inputs.release_tag }}
           VERSION: ${{ needs.meta.outputs.version }}
           UPSTREAM: ${{ needs.meta.outputs.upstream }}
-          PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="$GITHUB_REF_NAME"
+            if [[ "$TAG" == *-pre* ]]; then PRERELEASE=true; else PRERELEASE=false; fi
+          else
+            TAG="$INPUT_TAG"
+            PRERELEASE="$INPUT_PRERELEASE"
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "release $TAG already exists; published tags are never replaced" >&2
             exit 1
