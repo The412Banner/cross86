@@ -1,0 +1,270 @@
+name: Banner release
+
+# Fork-only workflow (The412Banner/cross86). Builds the same packages as upstream CI with the
+# release profile, adds a Winlator/Bannerlator component (.wcp + .zip, FEXCore slot), and can
+# publish them as a GitHub release.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag to publish (empty = artifacts only)
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: Publish as a prerelease (not Latest)
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  LLVM_MINGW_TAG: "20261117"
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      sha8: ${{ steps.m.outputs.sha8 }}
+      version: ${{ steps.m.outputs.version }}
+      code: ${{ steps.m.outputs.code }}
+      upstream: ${{ steps.m.outputs.upstream }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: m
+        run: |
+          set -euo pipefail
+          sha8="${GITHUB_SHA:0:8}"
+          base="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          # Newest commit that touched anything but this fork's own files = the upstream code built here.
+          upstream="$(git log -1 --format=%H -- . ':(exclude).github/workflows/banner-release.yml' ':(exclude)BANNER.md')"
+          code="$(git rev-list --count "$upstream")"
+          echo "sha8=$sha8" >> "$GITHUB_OUTPUT"
+          echo "version=${base}-${upstream:0:8}" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
+  winemu:
+    needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: arm64ec-pc-windows-msvc,aarch64-pc-windows-msvc,aarch64-pc-windows-gnullvm
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: banner-winemu-release
+
+      - name: Install zstd and zip
+        run: |
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none update || true
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends zstd zip
+
+      - name: Cache LLVM-MinGW
+        id: cache-llvm-mingw
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm-mingw
+          key: llvm-mingw-ubuntu-22.04-x86_64-${{ env.LLVM_MINGW_TAG }}
+
+      - name: Install LLVM-MinGW
+        if: steps.cache-llvm-mingw.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          dir="llvm-mingw-${LLVM_MINGW_TAG}-ucrt-ubuntu-22.04-x86_64"
+          url="https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_TAG}/${dir}.tar.xz"
+          mkdir -p "${RUNNER_TEMP}/llvm-mingw"
+          curl -fsSL "$url" | tar -xJ --strip-components=1 -C "${RUNNER_TEMP}/llvm-mingw"
+
+      - name: Build and package WinEmu archive (upstream layout)
+        env:
+          LLVM_MINGW_ROOT: ${{ runner.temp }}/llvm-mingw
+          PROFILE: release
+          CROSS86_PACKAGE_VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          export PATH="$LLVM_MINGW_ROOT/bin:$PATH"
+          bash scripts/package-winemu-tzst.sh
+          archive="target/packages/cross86-${CROSS86_PACKAGE_VERSION}.tzst"
+          listing="$(tar --zstd -tf "$archive")"
+          printf '%s\n' "$listing"
+          grep -qx 'cross86-arm64ec.dll' <<<"$listing"
+          grep -qx 'cross86-wow64.dll' <<<"$listing"
+          grep -qx 'cross86-cache-service.exe' <<<"$listing"
+
+      - name: Package Winlator/Bannerlator component (FEXCore slot)
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          CODE: ${{ needs.meta.outputs.code }}
+          UPSTREAM: ${{ needs.meta.outputs.upstream }}
+        run: |
+          set -euo pipefail
+          stage="$(mktemp -d)"
+          mkdir -p "$stage/system32"
+          tar --zstd -xf "target/packages/cross86-${VERSION}.tzst" -C "$stage/system32"
+          # The FEXCore component slot loads these two file names.
+          mv "$stage/system32/cross86-arm64ec.dll" "$stage/system32/libarm64ecfex.dll"
+          mv "$stage/system32/cross86-wow64.dll" "$stage/system32/libwow64fex.dll"
+          rm -f "$stage/system32/cross86-cache-service.exe"
+          cat > "$stage/profile.json" <<EOF
+          {
+            "type": "FEXCore",
+            "versionName": "Cross86-${VERSION}",
+            "versionCode": ${CODE},
+            "description": "cross86 ${VERSION} (asLody/cross86 ${UPSTREAM:0:8}), x86/x86-64 to ARM64 translator in the FEXCore slot",
+            "author": "asLody",
+            "files": [
+              {
+                "source": "system32/libarm64ecfex.dll",
+                "target": "\${system32}/libarm64ecfex.dll"
+              },
+              {
+                "source": "system32/libwow64fex.dll",
+                "target": "\${system32}/libwow64fex.dll"
+              }
+            ]
+          }
+          EOF
+          python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$stage/profile.json"
+          cat "$stage/profile.json"
+          chmod 755 "$stage/system32"/*.dll
+          tar --zstd --owner=0 --group=0 -cf "target/packages/Cross86-${VERSION}.wcp" -C "$stage" ./system32 ./profile.json
+          (cd "$stage" && zip -q -r - system32 profile.json) > "target/packages/Cross86-${VERSION}.zip"
+          tar --zstd -tvf "target/packages/Cross86-${VERSION}.wcp"
+          unzip -l "target/packages/Cross86-${VERSION}.zip"
+          sha256sum "$stage/system32"/*.dll
+
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd target/packages
+          sha256sum cross86-*.tzst Cross86-*.wcp Cross86-*.zip > SHA256SUMS-winemu.txt
+          cat SHA256SUMS-winemu.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cross86-winemu
+          path: |
+            target/packages/cross86-*.tzst
+            target/packages/Cross86-*.wcp
+            target/packages/Cross86-*.zip
+            target/packages/SHA256SUMS-winemu.txt
+          if-no-files-found: error
+
+  linux:
+    needs: meta
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: banner-linux-arm64-release
+
+      - name: Install zstd
+        run: |
+          if ! command -v zstd >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none update || true
+            sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends zstd
+          fi
+
+      - name: Build and package ARM64 Linux loader
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo build --profile release -p frontend-linux --bin loader-linux
+          bin="target/release/loader-linux"
+          file "$bin"
+          mkdir -p target/packages
+          archive="target/packages/cross86-linux-arm64-${VERSION}.tar.zst"
+          tar --zstd -cf "$archive" -C target/release loader-linux
+          tar --zstd -tf "$archive" | grep -qx 'loader-linux'
+          (cd target/packages && sha256sum "cross86-linux-arm64-${VERSION}.tar.zst" > SHA256SUMS-linux.txt)
+          cat target/packages/SHA256SUMS-linux.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cross86-linux-arm64
+          path: |
+            target/packages/cross86-linux-arm64-*.tar.zst
+            target/packages/SHA256SUMS-linux.txt
+          if-no-files-found: error
+
+  release:
+    needs: [meta, winemu, linux]
+    if: inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify and combine checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          cat SHA256SUMS-winemu.txt SHA256SUMS-linux.txt > SHA256SUMS.txt
+          rm SHA256SUMS-winemu.txt SHA256SUMS-linux.txt
+          sha256sum -c SHA256SUMS.txt
+          cp ../LICENSE-MIT ../LICENSE-APACHE .
+          ls -la
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          UPSTREAM: ${{ needs.meta.outputs.upstream }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists; published tags are never replaced" >&2
+            exit 1
+          fi
+          {
+            echo "A build of cross86, the open-source x86 and x86-64 to ARM64 translator written in Rust by [asLody](https://github.com/asLody). It lets Windows PC games and x86-64 Linux programs run on ARM64 devices, in the same place FEX is used today."
+            echo
+            echo "This is an unofficial community build of the upstream code, with nothing changed in the translator itself."
+            echo
+            echo "## Files"
+            echo
+            echo "- \`Cross86-${VERSION}.wcp\` / \`.zip\`: component for Winlator-style apps (Bannerlator and others). It installs in the FEXCore slot, so the two DLLs carry FEX's file names. Pick it where you would pick a FEXCore version."
+            echo "- \`cross86-${VERSION}.tzst\`: upstream layout (\`cross86-arm64ec.dll\`, \`cross86-wow64.dll\`, \`cross86-cache-service.exe\`)."
+            echo "- \`cross86-linux-arm64-${VERSION}.tar.zst\`: \`loader-linux\`, runs x86-64 Linux programs on ARM64 Linux."
+            echo "- \`SHA256SUMS.txt\`, \`LICENSE-MIT\`, \`LICENSE-APACHE\`."
+            echo
+            echo "## Source"
+            echo
+            echo "Built from [asLody/cross86@${UPSTREAM:0:8}](https://github.com/asLody/cross86/commit/${UPSTREAM}) with the release profile, by this fork's \`banner-release.yml\` workflow (run [${GITHUB_RUN_ID}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}))."
+            echo
+            echo "## Credits and licence"
+            echo
+            echo "cross86 is by [asLody](https://github.com/asLody) and contributors, dual-licensed MIT or Apache-2.0. Both licence texts are attached."
+          } > notes.md
+          flags=(--title "cross86 ${VERSION}" --notes-file notes.md --target "$GITHUB_SHA")
+          if [[ "$PRERELEASE" == "true" ]]; then
+            flags+=(--prerelease)
+          else
+            flags+=(--latest)
+          fi
+          gh release create "$TAG" dist/* "${flags[@]}"
+          gh release view "$TAG" --json tagName,isPrerelease,targetCommitish,assets -q '{tag: .tagName, pre: .isPrerelease, target: .targetCommitish, assets: [.assets[].name]}'
