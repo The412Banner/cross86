@@ -380,7 +380,11 @@ pub(super) fn visit_terminator_inputs(
             skipped,
         } => {
             match condition {
-                BranchCondition::Value(value) => push!(value),
+                BranchCondition::Value(value) => {
+                    if constant_condition(superblock, value).is_none() {
+                        push!(value);
+                    }
+                }
                 BranchCondition::Compare {
                     lhs,
                     rhs,
@@ -1081,6 +1085,13 @@ pub(super) fn constant_compare(
         NzcvCondition::NotEqual => Some(lhs != rhs),
         _ => None,
     }
+}
+
+/// Evaluates a branch value that an IR pass resolved to a constant.
+///
+/// Immediates are folded into their users and have no location of their own.
+pub(super) fn constant_condition(superblock: &SuperBlock, value: ValueId) -> Option<bool> {
+    immediate_value(superblock, value).map(|value| value != 0)
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

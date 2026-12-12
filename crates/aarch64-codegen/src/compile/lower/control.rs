@@ -12,7 +12,9 @@ use super::super::allocation::Location;
 use super::super::condition::Cond;
 use super::super::output::CompiledBlockEntry;
 use super::super::scratch::BufferPool;
-use super::super::selection::{BitSlice, constant_compare, upper_bits_are_zero, zero_test};
+use super::super::selection::{
+    BitSlice, constant_compare, constant_condition, upper_bits_are_zero, zero_test,
+};
 use super::super::{CompileError, CompiledExit, CompiledExitTarget, LoweringSite, StateBindings};
 use super::Emitter;
 use super::copies::ParallelCopy;
@@ -296,9 +298,20 @@ impl<'a, 'ir, 'code, 'bindings, 'pool, B: StateBindings>
         next: Option<BlockId>,
     ) -> Result<(), CompileError> {
         let branch = match condition {
-            aarch64_ir::BranchCondition::Value(value) => Branch::NonZero(
-                self.branch_test(BitSlice::direct(self.emitter.superblock, value)?)?,
-            ),
+            aarch64_ir::BranchCondition::Value(value) => {
+                if let Some(value) = constant_condition(self.emitter.superblock, value) {
+                    return self.emit_constant_target(
+                        block,
+                        value,
+                        terminator,
+                        if value { taken } else { skipped },
+                        next,
+                    );
+                }
+                Branch::NonZero(
+                    self.branch_test(BitSlice::direct(self.emitter.superblock, value)?)?,
+                )
+            }
             aarch64_ir::BranchCondition::Constant(value) => {
                 return self.emit_constant_target(
                     block,

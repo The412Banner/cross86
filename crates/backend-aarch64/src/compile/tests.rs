@@ -8513,3 +8513,40 @@ fn audit_regressions_native_execution_afp_and_performance() {
         &[0x00, 0x00, 0x00, 0x00, 0x00, 0xde, 0xdd, 0xdd, 0xfd, 0x3f]
     );
 }
+
+#[test]
+fn zero_test_branch_on_forwarded_store_immediate_is_resolved() {
+    // DiRT 4 stores a constant flag byte and immediately tests it. Forwarding
+    // the store leaves the branch testing an immediate with no location.
+    let unconditional_branches = |stored: u8, jcc: u8| {
+        compile(&[
+            0xc6, 0x03, stored, // mov byte [rbx],stored
+            0x80, 0x3b, 0x00, // cmp byte [rbx],0
+            jcc, 0x03, // jcc taken
+            0x31, 0xc0, // xor eax,eax
+            0xc3, // ret
+            0x31, 0xc0, // taken: xor eax,eax
+            0xc3, // ret
+        ])
+        .code_words()
+        .iter()
+        .filter(|&&word| word & 0xfc00_0000 == enc::b(0))
+        .count()
+    };
+    const JE: u8 = 0x74;
+    const JNE: u8 = 0x75;
+
+    // The taken block does not follow its branch, so only a taken constant
+    // branch needs a jump.
+    for (fallthrough, taken) in [
+        ((0x00, JNE), (0x00, JE)),
+        ((0x01, JE), (0x01, JNE)),
+        ((0x80, JE), (0x80, JNE)),
+    ] {
+        assert_eq!(
+            unconditional_branches(fallthrough.0, fallthrough.1) + 1,
+            unconditional_branches(taken.0, taken.1),
+            "{fallthrough:x?} {taken:x?}"
+        );
+    }
+}
