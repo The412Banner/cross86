@@ -54,13 +54,17 @@ Dual-licensed under **MIT** or **Apache-2.0**.
 
 ## About this fork
 
-This is [The412Banner](https://github.com/The412Banner)'s fork of [asLody/cross86](https://github.com/asLody/cross86). The translator code is unchanged. The fork adds ready-made builds on the [Releases](https://github.com/The412Banner/cross86/releases) page, including a `.wcp` component for Winlator-style apps (Bannerlator and others) that installs in the FEXCore slot, and a written study of the code.
+This is [The412Banner](https://github.com/The412Banner)'s fork of [asLody/cross86](https://github.com/asLody/cross86). It carries a small number of fixes on top of upstream, listed below. The fork adds ready-made builds on the [Releases](https://github.com/The412Banner/cross86/releases) page, including a `.wcp` component for Winlator-style apps (Bannerlator and others) that installs in the FEXCore slot, and a written study of the code.
+
+### Fixes in this fork
+
+- `fix(aarch64): resolve branches that test a forwarded constant`. DiRT 4 stopped at start with a cross86 translator error (`backend_codegen`, `InvalidValueAt`). When code stores a value and then tests it against zero, the optimiser can turn the branch into a test of a constant, which code generation had no place for. Such branches now jump straight to the right target. A regression test is included.
 
 cross86 is by [asLody](https://github.com/asLody) and contributors. Its 80-bit math is based on Berkeley SoftFloat 3e by John R. Hauser (`LICENSE-SoftFloat-3e.txt`).
 
 ### Which file to use
 
-Get the files from the [Releases](https://github.com/The412Banner/cross86/releases) page. `<version>` is the release version, for example `0.1.0-5d259ea1`.
+Get the files from the [Releases](https://github.com/The412Banner/cross86/releases) page. `<version>` is the release version, for example `0.1.0-7c4f8fe6`.
 
 | App | File | Steps |
 |---|---|---|
@@ -78,7 +82,7 @@ Get the files from the [Releases](https://github.com/The412Banner/cross86/releas
 <details>
 <summary><strong>Code study: what cross86 is, how it works, strengths, risks, and how it compares with FEXCore and Box64</strong></summary>
 
-This is a summary of a full read of the cross86 source at commit `5d259ea1` (about 290,000 lines of Rust plus about 38,000 lines of assembly and C), done on 12 Dec 2026. FEX and Box64 facts were checked against their code the same day (FEX-2612.1, Box64 v0.4.4 plus its main branch). Findings come from reading the code. This build has not been tested on a device yet.
+This is a summary of a full read of the cross86 source at commit `5d259ea1` (about 290,000 lines of Rust plus about 38,000 lines of assembly and C), done on 12 Dec 2026. FEX and Box64 facts were checked against their code the same day (FEX-2612.1, Box64 v0.4.4 plus its main branch). Findings come from reading the code; device test results are in each release's notes.
 
 **What cross86 is**
 

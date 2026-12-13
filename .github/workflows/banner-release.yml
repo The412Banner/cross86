@@ -39,6 +39,7 @@ jobs:
       version: ${{ steps.m.outputs.version }}
       code: ${{ steps.m.outputs.code }}
       upstream: ${{ steps.m.outputs.upstream }}
+      code_commit: ${{ steps.m.outputs.code_commit }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,12 +49,14 @@ jobs:
           set -euo pipefail
           sha8="${GITHUB_SHA:0:8}"
           base="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          # Newest commit that touched anything but this fork's own files = the upstream code built here.
-          upstream="$(git log -1 --format=%H -- . ':(exclude).github/workflows/banner-release.yml' ':(exclude)README.md' ':(exclude)LICENSE-SoftFloat-3e.txt')"
-          code="$(git rev-list --count "$upstream")"
+          # Code built here = newest commit outside this fork's docs/CI files; upstream base = newest commit not made by this fork.
+          code_commit="$(git log -1 --format=%H -- . ':(exclude).github' ':(exclude)README.md' ':(exclude)LICENSE-SoftFloat-3e.txt')"
+          upstream="$(git log -1 --format=%H --perl-regexp --author='^(?!The412Banner).*$')"
+          code="$(git rev-list --count "$code_commit")"
           echo "sha8=$sha8" >> "$GITHUB_OUTPUT"
-          echo "version=${base}-${upstream:0:8}" >> "$GITHUB_OUTPUT"
+          echo "version=${base}-${code_commit:0:8}" >> "$GITHUB_OUTPUT"
           echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "code_commit=$code_commit" >> "$GITHUB_OUTPUT"
           echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
           cat "$GITHUB_OUTPUT"
 
@@ -239,6 +242,7 @@ jobs:
           INPUT_TAG: ${{ inputs.release_tag }}
           VERSION: ${{ needs.meta.outputs.version }}
           UPSTREAM: ${{ needs.meta.outputs.upstream }}
+          CODE_COMMIT: ${{ needs.meta.outputs.code_commit }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
@@ -253,26 +257,24 @@ jobs:
             echo "release $TAG already exists; published tags are never replaced" >&2
             exit 1
           fi
-          {
-            echo "A build of cross86, the open-source x86 and x86-64 to ARM64 translator written in Rust by [asLody](https://github.com/asLody). It lets Windows PC games and x86-64 Linux programs run on ARM64 devices, in the same place FEX is used today."
-            echo
-            echo "This is an unofficial community build of the upstream code, with nothing changed in the translator itself."
-            echo
-            echo "## Files"
-            echo
-            echo "- \`Cross86-${VERSION}.wcp\` / \`.zip\`: component for Winlator-style apps (Bannerlator and others). It installs in the FEXCore slot, so the two DLLs carry FEX's file names. Pick it where you would pick a FEXCore version."
-            echo "- \`cross86-${VERSION}.tzst\`: upstream layout (\`cross86-arm64ec.dll\`, \`cross86-wow64.dll\`, \`cross86-cache-service.exe\`)."
-            echo "- \`cross86-linux-arm64-${VERSION}.tar.zst\`: \`loader-linux\`, runs x86-64 Linux programs on ARM64 Linux."
-            echo "- \`SHA256SUMS.txt\`, \`LICENSE-MIT\`, \`LICENSE-APACHE\`, \`LICENSE-SoftFloat-3e.txt\`."
-            echo
-            echo "## Source"
-            echo
-            echo "Built from [asLody/cross86@${UPSTREAM:0:8}](https://github.com/asLody/cross86/commit/${UPSTREAM}) with the release profile, by this fork's \`banner-release.yml\` workflow (run [${GITHUB_RUN_ID}](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}))."
-            echo
-            echo "## Credits and licence"
-            echo
-            echo "cross86 is by [asLody](https://github.com/asLody) and contributors, dual-licensed MIT or Apache-2.0. Its 80-bit math is based on Berkeley SoftFloat 3e by John R. Hauser. All three licence texts are attached."
-          } > notes.md
+          python3 - "$VERSION" "$CODE_COMMIT" "$UPSTREAM" <<'PY'
+          import sys, os, re
+          version, code, upstream = sys.argv[1:4]
+          notes = open(".github/RELEASE_NOTES.md").read()
+          subs = {"VERSION": version, "CODE": code, "CODE8": code[:8], "UPSTREAM": upstream,
+                  "UPSTREAM8": upstream[:8], "RUN_ID": os.environ["GITHUB_RUN_ID"],
+                  "SERVER": os.environ["GITHUB_SERVER_URL"], "REPO": os.environ["GITHUB_REPOSITORY"]}
+          for k, v in subs.items():
+              notes = notes.replace("{" + k + "}", v)
+          left = re.findall(r"\{[A-Z0-9_]+\}", notes)
+          if left:
+              sys.exit(f"unfilled placeholders: {left}")
+          readme = open("README.md").read()
+          m = re.search(r"<details>.*?</details>", readme, re.S)
+          if m:
+              notes += "\n## Code study\n\n" + m.group(0) + "\n"
+          open("notes.md", "w").write(notes)
+          PY
           flags=(--title "cross86 ${VERSION}" --notes-file notes.md --target "$GITHUB_SHA")
           if [[ "$PRERELEASE" == "true" ]]; then
             flags+=(--prerelease)
