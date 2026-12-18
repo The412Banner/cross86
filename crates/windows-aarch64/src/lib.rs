@@ -32,6 +32,191 @@ const REG_QWORD: u32 = 11;
 const PROCESSOR_KEY: &[u8] =
     b"\\Registry\\Machine\\Hardware\\Description\\System\\CentralProcessor\\0";
 
+#[cfg(all(
+    target_os = "windows",
+    any(target_arch = "aarch64", target_arch = "arm64ec")
+))]
+const SYSTEM_BASIC_INFORMATION_CLASS: u32 = 0;
+#[cfg(any(
+    test,
+    all(
+        target_os = "windows",
+        any(target_arch = "aarch64", target_arch = "arm64ec")
+    )
+))]
+const TEB_PEB_OFFSET: usize = 0x60;
+#[cfg(any(
+    test,
+    all(
+        target_os = "windows",
+        any(target_arch = "aarch64", target_arch = "arm64ec")
+    )
+))]
+const PEB_NUMBER_OF_PROCESSORS_OFFSET: usize = 0xB8;
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "windows",
+        any(target_arch = "aarch64", target_arch = "arm64ec")
+    )
+))]
+#[repr(C)]
+#[derive(Default)]
+struct SystemBasicInformation {
+    reserved: u32,
+    maximum_increment: u32,
+    physical_page_size: u32,
+    number_of_physical_pages: u32,
+    lowest_physical_page: u32,
+    highest_physical_page: u32,
+    allocation_granularity: u32,
+    lowest_user_address: usize,
+    highest_user_address: usize,
+    active_processors_affinity_mask: usize,
+    number_of_processors: u8,
+}
+
+#[cfg(all(
+    target_pointer_width = "64",
+    any(
+        test,
+        all(
+            target_os = "windows",
+            any(target_arch = "aarch64", target_arch = "arm64ec")
+        )
+    )
+))]
+const _: () = {
+    assert!(core::mem::size_of::<SystemBasicInformation>() == 64);
+    assert!(core::mem::offset_of!(SystemBasicInformation, number_of_processors) == 56);
+};
+
+/// Returns the host logical processor count visible to the current process,
+/// falling back to `1` when unavailable.
+#[must_use]
+pub fn logical_processor_count() -> u32 {
+    #[cfg(all(
+        target_os = "windows",
+        any(target_arch = "aarch64", target_arch = "arm64ec")
+    ))]
+    {
+        let peb_count = unsafe { peb_number_of_processors_from_teb(current_teb()) };
+        let sys_basic_count = if peb_count.is_some() {
+            None
+        } else {
+            query_system_basic_processor_count()
+        };
+        resolve_logical_processor_count(peb_count, sys_basic_count)
+    }
+    #[cfg(not(all(
+        target_os = "windows",
+        any(target_arch = "aarch64", target_arch = "arm64ec")
+    )))]
+    {
+        1
+    }
+}
+
+#[cfg(all(
+    target_os = "windows",
+    any(target_arch = "aarch64", target_arch = "arm64ec")
+))]
+fn current_teb() -> *const u8 {
+    let teb: *const u8;
+    unsafe {
+        core::arch::asm!(
+            "mov {teb}, x18",
+            teb = out(reg) teb,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    teb
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "windows",
+        any(target_arch = "aarch64", target_arch = "arm64ec")
+    )
+))]
+unsafe fn peb_number_of_processors_from_teb(teb: *const u8) -> Option<u32> {
+    if teb.is_null() {
+        return None;
+    }
+    let peb = unsafe { teb.add(TEB_PEB_OFFSET).cast::<*const u8>().read() };
+    if peb.is_null() {
+        return None;
+    }
+    let count = unsafe {
+        peb.add(PEB_NUMBER_OF_PROCESSORS_OFFSET)
+            .cast::<u32>()
+            .read()
+    };
+    (count != 0).then_some(count)
+}
+
+#[cfg(all(
+    target_os = "windows",
+    any(target_arch = "aarch64", target_arch = "arm64ec")
+))]
+fn query_system_basic_processor_count() -> Option<u32> {
+    let mut info = SystemBasicInformation::default();
+    let mut returned = 0_u32;
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_BASIC_INFORMATION_CLASS,
+            ptr::from_mut(&mut info).cast(),
+            core::mem::size_of::<SystemBasicInformation>() as u32,
+            &mut returned,
+        )
+    };
+    parse_system_basic_processor_count(status, returned, &info)
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "windows",
+        any(target_arch = "aarch64", target_arch = "arm64ec")
+    )
+))]
+const fn parse_system_basic_processor_count(
+    status: i32,
+    returned: u32,
+    info: &SystemBasicInformation,
+) -> Option<u32> {
+    let min_len = core::mem::offset_of!(SystemBasicInformation, number_of_processors) + 1;
+    if status < 0 || (returned != 0 && (returned as usize) < min_len) {
+        return None;
+    }
+    if info.number_of_processors == 0 {
+        return None;
+    }
+    Some(info.number_of_processors as u32)
+}
+
+#[cfg(any(
+    test,
+    all(
+        target_os = "windows",
+        any(target_arch = "aarch64", target_arch = "arm64ec")
+    )
+))]
+const fn resolve_logical_processor_count(
+    peb_count: Option<u32>,
+    sys_basic_count: Option<u32>,
+) -> u32 {
+    match peb_count {
+        Some(count) if count != 0 => count,
+        _ => match sys_basic_count {
+            Some(count) if count != 0 => count,
+            _ => 1,
+        },
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct El1Arm64HostFeatures {
@@ -413,5 +598,99 @@ unsafe extern "system" {
         information_size: u32,
         returned: *mut u32,
     ) -> i32;
+    #[cfg(all(
+        target_os = "windows",
+        any(target_arch = "aarch64", target_arch = "arm64ec")
+    ))]
+    fn NtQuerySystemInformation(
+        information_class: u32,
+        information: *mut c_void,
+        information_size: u32,
+        returned: *mut u32,
+    ) -> i32;
     fn NtClose(key: *mut c_void) -> i32;
+}
+
+#[cfg(test)]
+mod tests {
+    use core::ptr;
+
+    use super::{
+        PEB_NUMBER_OF_PROCESSORS_OFFSET, SystemBasicInformation, TEB_PEB_OFFSET,
+        parse_system_basic_processor_count, peb_number_of_processors_from_teb,
+        resolve_logical_processor_count,
+    };
+
+    #[repr(C, align(8))]
+    struct AlignedBytes<const N: usize>([u8; N]);
+
+    #[test]
+    fn peb_processor_count_reads_non_zero_values_and_ignores_missing_or_zero() {
+        assert_eq!(
+            unsafe { peb_number_of_processors_from_teb(ptr::null()) },
+            None
+        );
+
+        let mut teb = AlignedBytes([0_u8; TEB_PEB_OFFSET + 8]);
+        assert_eq!(
+            unsafe { peb_number_of_processors_from_teb(teb.0.as_ptr()) },
+            None
+        );
+
+        let mut peb = AlignedBytes([0_u8; PEB_NUMBER_OF_PROCESSORS_OFFSET + 4]);
+        unsafe {
+            teb.0
+                .as_mut_ptr()
+                .add(TEB_PEB_OFFSET)
+                .cast::<*const u8>()
+                .write(peb.0.as_ptr());
+        }
+        assert_eq!(
+            unsafe { peb_number_of_processors_from_teb(teb.0.as_ptr()) },
+            None
+        );
+
+        for count in [1_u32, 16, 256] {
+            unsafe {
+                peb.0
+                    .as_mut_ptr()
+                    .add(PEB_NUMBER_OF_PROCESSORS_OFFSET)
+                    .cast::<u32>()
+                    .write(count);
+            }
+            assert_eq!(
+                unsafe { peb_number_of_processors_from_teb(teb.0.as_ptr()) },
+                Some(count)
+            );
+        }
+    }
+
+    #[test]
+    fn system_basic_processor_count_validates_status_length_and_non_zero_count() {
+        let mut info = SystemBasicInformation {
+            number_of_processors: 12,
+            ..SystemBasicInformation::default()
+        };
+        let size = core::mem::size_of::<SystemBasicInformation>() as u32;
+        assert_eq!(parse_system_basic_processor_count(0, size, &info), Some(12));
+        assert_eq!(parse_system_basic_processor_count(0, 0, &info), Some(12));
+        assert_eq!(
+            parse_system_basic_processor_count(0xc000_0001_u32 as i32, size, &info),
+            None
+        );
+        assert_eq!(parse_system_basic_processor_count(0, 56, &info), None);
+
+        info.number_of_processors = 0;
+        assert_eq!(parse_system_basic_processor_count(0, size, &info), None);
+    }
+
+    #[test]
+    fn resolve_logical_processor_count_prefers_peb_then_sys_basic_then_one() {
+        assert_eq!(resolve_logical_processor_count(Some(16), Some(8)), 16);
+        assert_eq!(resolve_logical_processor_count(Some(512), Some(8)), 512);
+        assert_eq!(resolve_logical_processor_count(None, Some(12)), 12);
+        assert_eq!(resolve_logical_processor_count(Some(0), Some(12)), 12);
+        assert_eq!(resolve_logical_processor_count(Some(0), Some(0)), 1);
+        assert_eq!(resolve_logical_processor_count(None, None), 1);
+    }
 }
