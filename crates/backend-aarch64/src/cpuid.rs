@@ -521,6 +521,9 @@ impl CpuidTable {
     }
 
     fn function_4000_0000h(&self) -> CpuidResult {
+        if self.hide_hypervisor_bit {
+            return CpuidResult::default();
+        }
         CpuidResult {
             eax: 0x4000_0001,
             ebx: u32::from_le_bytes([
@@ -545,6 +548,9 @@ impl CpuidTable {
     }
 
     fn function_4000_0001h(&self, leaf: u32) -> CpuidResult {
+        if self.hide_hypervisor_bit {
+            return CpuidResult::default();
+        }
         if leaf == 0 {
             CpuidResult {
                 eax: 0b0010,
@@ -740,8 +746,19 @@ mod tests {
     #[test]
     fn hypervisor_signature() {
         let table = default_table();
+        let leaf1 = table.run(1, 0);
+        assert_ne!(leaf1.ecx & (1 << 31), 0);
+
         let r = table.run(0x4000_0000, 0);
         assert_eq!(r.eax, 0x4000_0001);
+        let mut sig = [0u8; 12];
+        sig[0..4].copy_from_slice(&r.ebx.to_le_bytes());
+        sig[4..8].copy_from_slice(&r.ecx.to_le_bytes());
+        sig[8..12].copy_from_slice(&r.edx.to_le_bytes());
+        assert_eq!(&sig, b"CRS86CRS86\x00\x00");
+
+        let features = table.run(0x4000_0001, 0);
+        assert_eq!(features.eax, 0b0010);
     }
 
     #[test]
@@ -1050,8 +1067,25 @@ mod tests {
     #[test]
     fn hide_hypervisor_bit() {
         let mut table = default_table();
+        assert_ne!(table.run(1, 0).ecx & (1 << 31), 0);
+        assert_ne!(table.run(0x4000_0000, 0).eax, 0);
+        assert_ne!(table.run(0x4000_0001, 0).eax, 0);
+
         table.set_hide_hypervisor_bit(true);
-        let r = table.run(1, 0);
-        assert_eq!(r.ecx & (1 << 31), 0);
+
+        let leaf1 = table.run(1, 0);
+        assert_eq!(leaf1.ecx & (1 << 31), 0);
+
+        let leaf4000_0000 = table.run(0x4000_0000, 0);
+        assert_eq!(leaf4000_0000.eax, 0);
+        assert_eq!(leaf4000_0000.ebx, 0);
+        assert_eq!(leaf4000_0000.ecx, 0);
+        assert_eq!(leaf4000_0000.edx, 0);
+
+        let leaf4000_0001 = table.run(0x4000_0001, 0);
+        assert_eq!(leaf4000_0001.eax, 0);
+        assert_eq!(leaf4000_0001.ebx, 0);
+        assert_eq!(leaf4000_0001.ecx, 0);
+        assert_eq!(leaf4000_0001.edx, 0);
     }
 }
