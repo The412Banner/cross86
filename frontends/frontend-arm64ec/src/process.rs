@@ -150,7 +150,8 @@ pub fn initialize() -> &'static Process {
         if let Some(cache) = &artifact_cache {
             engine = engine.with_artifact_cache(Arc::new(cache.clone()));
         }
-        let cpuid = CpuidTable::new_with_overrides(features, config.guest_features, 1, options.tsc);
+        let cores = windows_aarch64::logical_processor_count();
+        let cpuid = CpuidTable::new_with_overrides(features, config.guest_features, cores, options.tsc);
         let processor_info = ProcessorInfo::from_cpuid(&cpuid);
         let exception_dispatcher =
             crate::call_checker::native_ntdll_export(b"KiUserExceptionDispatcher").unwrap_or(0);

@@ -76,7 +76,9 @@ pub fn initialize() -> &'static Process {
         }
         ntdll::flush_instruction_cache(bop, 4);
 
-        let cpuid = CpuidTable::new_with_overrides(features, config.guest_features, 1, options.tsc);
+        let cores = windows_aarch64::logical_processor_count();
+        let cpuid =
+            CpuidTable::new_with_overrides(features, config.guest_features, cores, options.tsc);
         let processor_info = ProcessorInfo::from_cpuid(&cpuid);
         let bnet_force_x86 = BnetForceX86::initialize();
         Process {
