@@ -2405,7 +2405,6 @@ aarch64_ir_macros::define_ops! {
     #[state]
     #[faultable]
     #[fp]
-    #[implicit_nzcv_clobber]
     #[coalesce(value: lhs)]
     #[aux(operation: crate::FpMaskCompareOp)]
     ScalarFpMaskCompare(lhs: V128, rhs: V128) -> (value: V128);

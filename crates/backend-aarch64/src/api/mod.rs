@@ -388,5 +388,36 @@ mod tests {
             namespace.translation_profile,
             different_tsc.translation_profile
         );
+
+        let apflg = backend(
+            HostFeatures::REQUIRED
+                | HostFeatures::FLAGM
+                | HostFeatures::FLAGM2
+                | HostFeatures::APPLE_APFLG,
+            TranslationOptions::default(),
+        )
+        .cache_namespace_for_build(
+            "build-a",
+            runtime::frontend::GuestMode::X86_64,
+            TranslationContext::BASELINE,
+        );
+        assert_ne!(
+            namespace.required_host_features,
+            apflg.required_host_features
+        );
+
+        let no_apflg = backend(
+            HostFeatures::REQUIRED,
+            TranslationOptions::default().with_hardware_apflg_enabled(false),
+        )
+        .cache_namespace_for_build(
+            "build-a",
+            runtime::frontend::GuestMode::X86_64,
+            TranslationContext::BASELINE,
+        );
+        assert_ne!(
+            namespace.translation_profile,
+            no_apflg.translation_profile
+        );
     }
 }

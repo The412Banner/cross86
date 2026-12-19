@@ -274,6 +274,7 @@ mod tests {
         let reader = RecoveryReader {
             machine: &machine,
             tail: &tail,
+            hardware_apflg: false,
         };
         let mut context = GuestContext::default();
         context.gpr.fill(u64::MAX);
@@ -306,6 +307,7 @@ mod tests {
         let reader = RecoveryReader {
             machine: &machine,
             tail: &tail,
+            hardware_apflg: false,
         };
         let mut context = GuestContext::default();
         context.arithmetic_flags = u32::MAX;
@@ -325,6 +327,44 @@ mod tests {
     }
 
     #[test]
+    fn fault_recovery_apflg_reads_af_bit27_and_pf_bit26_ignoring_freed_gprs() {
+        let mut registers = [0; 31];
+        registers[JIT_ABI.flags.pf as usize] = 0xdead_beef;
+        registers[JIT_ABI.flags.af as usize] = 0xcafe_babe;
+        let mut arena = TailArena::default();
+        let tail = make_tail(&mut arena, &[]);
+
+        for &(af, pf) in &[(false, false), (false, true), (true, false), (true, true)] {
+            let pstate = 0x8000_0000_u64
+                | (u64::from(af) << 27)
+                | (u64::from(pf) << 26);
+            let machine = machine(registers, pstate);
+            let reader = RecoveryReader {
+                machine: &machine,
+                tail: &tail,
+                hardware_apflg: true,
+            };
+            let mut context = GuestContext::default();
+            reader
+                .apply(
+                    CompiledFlags::Native {
+                        carry_inverted: true,
+                    },
+                    None,
+                    None,
+                    &mut context,
+                )
+                .unwrap_or_else(|error| panic!("APFLG flag recovery failed: {error:?}"));
+
+            let expected = (1 << 7)
+                | (1 << 0)
+                | (u32::from(af) << 4)
+                | (u32::from(pf) << 2);
+            assert_eq!(context.arithmetic_flags, expected);
+        }
+    }
+
+    #[test]
     fn fault_recovery_copies_guest_register_aliases_from_the_original_frame() {
         let mut registers = [0; 31];
         for (guest, &host) in JIT_ABI.guest.gprs.iter().enumerate() {
@@ -340,6 +380,7 @@ mod tests {
         let reader = RecoveryReader {
             machine: &machine,
             tail: &tail,
+            hardware_apflg: false,
         };
         let mut context = GuestContext::default();
 
@@ -375,6 +416,7 @@ mod tests {
         let reader = RecoveryReader {
             machine: &machine,
             tail: &tail,
+            hardware_apflg: false,
         };
         let mut context = GuestContext::default();
 
@@ -403,6 +445,7 @@ mod tests {
         let reader = RecoveryReader {
             machine: &machine,
             tail: &tail,
+            hardware_apflg: false,
         };
         let mut context = GuestContext::default();
 
@@ -428,6 +471,7 @@ mod tests {
         let reader = RecoveryReader {
             machine: &machine,
             tail: &tail,
+            hardware_apflg: false,
         };
         let mut context = GuestContext::default();
 
@@ -500,6 +544,7 @@ mod tests {
         let reader = RecoveryReader {
             machine: &reg_state,
             tail: &tail,
+            hardware_apflg: false,
         };
         let mut context = GuestContext::default();
         context.x87_top = 3;

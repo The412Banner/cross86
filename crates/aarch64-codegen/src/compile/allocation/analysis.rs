@@ -21,6 +21,7 @@ impl OperandInfo {
         layout: &Layout,
         bindings: &B,
         precise_fault_flags: bool,
+        hardware_apflg: bool,
         pool: &BufferPool,
     ) -> Result<Self, CompileError> {
         let mut info = Self {
@@ -53,7 +54,8 @@ impl OperandInfo {
 
         let all_instructions = superblock.instruction_slice();
         let all_values = superblock.value_slice();
-        let collect_rmw = !precise_fault_flags && superblock.has_aux_flag_store();
+        let collect_rmw =
+            !precise_fault_flags && !hardware_apflg && superblock.has_aux_flag_store();
         let mut rmw_stores = pool.take_rmw_stores();
         let mut last_inputs = pool.take_positions();
         last_inputs.resize(superblock.value_count(), 0);
@@ -110,6 +112,7 @@ impl OperandInfo {
                 let props = opcode.properties();
                 let recovery_early_clobber = props.contains(OpProperties::FAULT_EARLY_CLOBBER);
                 if precise_fault_flags
+                    && !hardware_apflg
                     && props.contains(OpProperties::MAY_FAULT)
                     && let Some(flags) = superblock.instruction_recovery_flags(*instruction)
                 {

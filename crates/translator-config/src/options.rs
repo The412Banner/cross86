@@ -46,6 +46,7 @@ impl ConfigPreset {
             Self::Default => {
                 options.tso_mode = TsoMode::AcqRel;
                 options.use_hardware_tso = true;
+                options.use_hardware_apflg = true;
                 options.vector_tso_mode = VectorTsoMode::MatchTso;
                 options.x87_precision = X87Precision::Extended;
                 options.strict_simd_alignment = false;
@@ -56,6 +57,7 @@ impl ConfigPreset {
             Self::Performance => {
                 options.tso_mode = TsoMode::AcqRel;
                 options.use_hardware_tso = true;
+                options.use_hardware_apflg = true;
                 options.vector_tso_mode = VectorTsoMode::Relaxed;
                 options.x87_precision = X87Precision::Double;
                 options.strict_simd_alignment = false;
@@ -66,6 +68,7 @@ impl ConfigPreset {
             Self::Compat => {
                 options.tso_mode = TsoMode::AcqRel;
                 options.use_hardware_tso = true;
+                options.use_hardware_apflg = true;
                 options.vector_tso_mode = VectorTsoMode::MatchTso;
                 options.x87_precision = X87Precision::Extended;
                 options.strict_simd_alignment = false;
@@ -80,6 +83,7 @@ impl ConfigPreset {
             Self::Strict => {
                 options.tso_mode = TsoMode::Barriered;
                 options.use_hardware_tso = false;
+                options.use_hardware_apflg = false;
                 options.vector_tso_mode = VectorTsoMode::MatchTso;
                 options.x87_precision = X87Precision::Extended;
                 options.strict_simd_alignment = true;
@@ -399,6 +403,7 @@ impl ProcessConfigPatch {
 pub struct TranslationOptionsPatch {
     pub tso_mode: Option<TsoMode>,
     pub use_hardware_tso: Option<bool>,
+    pub use_hardware_apflg: Option<bool>,
     pub adaptive_tso: Option<bool>,
     pub vector_tso_mode: Option<VectorTsoMode>,
     pub x87_precision: Option<X87Precision>,
@@ -414,6 +419,7 @@ impl TranslationOptionsPatch {
     pub fn is_empty(&self) -> bool {
         self.tso_mode.is_none()
             && self.use_hardware_tso.is_none()
+            && self.use_hardware_apflg.is_none()
             && self.adaptive_tso.is_none()
             && self.vector_tso_mode.is_none()
             && self.x87_precision.is_none()
@@ -432,6 +438,7 @@ impl TranslationOptionsPatch {
         assign(&mut options.adaptive_tso, self.adaptive_tso);
         assign(&mut options.tso_mode, self.tso_mode);
         assign(&mut options.use_hardware_tso, self.use_hardware_tso);
+        assign(&mut options.use_hardware_apflg, self.use_hardware_apflg);
         assign(&mut options.vector_tso_mode, self.vector_tso_mode);
         assign(&mut options.x87_precision, self.x87_precision);
         assign(
@@ -473,6 +480,9 @@ impl TranslationOptionsPatch {
                 }
                 "use_hardware_tso" => {
                     patch.use_hardware_tso = Some(expect_bool(path, key, value)?);
+                }
+                "use_hardware_apflg" => {
+                    patch.use_hardware_apflg = Some(expect_bool(path, key, value)?);
                 }
                 "vector_tso_mode" => {
                     patch.vector_tso_mode = Some(parse_named(

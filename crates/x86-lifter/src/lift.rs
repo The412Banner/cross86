@@ -50,6 +50,7 @@ pub struct LiftOptions {
     pub x87_precision_guard: Option<bool>,
     pub x87_fast_stack: bool,
     pub x87_fast_stack_ext80: bool,
+    pub hardware_apflg: bool,
 }
 
 impl LiftOptions {
@@ -184,7 +185,8 @@ pub fn lift_pooled_timed(
         saved_stack: u16,
     }
     let mut pending_cold_windows = alloc::vec::Vec::new();
-    let mut state = GuestState::new(state_layout, FlagState::new());
+    let default_flags = FlagState::new_with_apflg(options.hardware_apflg);
+    let mut state = GuestState::new(state_layout, default_flags);
     for block_index in 0..blocks.len() {
         let input = blocks[block_index];
         let instructions = input.instructions();
@@ -199,7 +201,7 @@ pub fn lift_pooled_timed(
         let last_options = options
             .with_memory_order(input.memory_order(instructions.len() - 1, options.memory_order));
 
-        let flags = entry_flags[block_index].unwrap_or_else(FlagState::new);
+        let flags = entry_flags[block_index].unwrap_or(default_flags);
         if block_index == 0 {
             state.set_flags(flags);
         } else {
@@ -305,7 +307,7 @@ pub fn lift_pooled_timed(
                     saved_stack,
                 });
                 block = builder.block(hot_id)?;
-                state.reset(edge_flags.unwrap_or_else(FlagState::new));
+                state.reset(edge_flags.unwrap_or_else(|| FlagState::new_with_apflg(options.hardware_apflg)));
                 state.seed_ymm_high_zeros(saved_ymm);
                 state.seed_stack_derived(saved_stack);
                 state
@@ -397,7 +399,7 @@ pub fn lift_pooled_timed(
                 };
                 block.branch_targets(Some(source), condition, taken, skipped)?;
                 block = builder.block(cont_id)?;
-                state.reset(edge_flags.unwrap_or_else(FlagState::new));
+                state.reset(edge_flags.unwrap_or_else(|| FlagState::new_with_apflg(options.hardware_apflg)));
                 state.seed_ymm_high_zeros(saved_ymm);
                 state.seed_stack_derived(saved_stack);
             }
@@ -567,7 +569,10 @@ pub fn lift_pooled_timed(
     }
     for cold in pending_cold_windows {
         let mut cold_block = builder.block(cold.cold_id)?;
-        state.reset(cold.edge_flags.unwrap_or_else(FlagState::new));
+        state.reset(
+            cold.edge_flags
+                .unwrap_or_else(|| FlagState::new_with_apflg(options.hardware_apflg)),
+        );
         state.seed_ymm_high_zeros(cold.saved_ymm);
         state.seed_stack_derived(cold.saved_stack);
         let cold_source = cold_block.add_source(aarch64_ir::GuestSource::new(cold.inst.ip()))?;
@@ -1208,7 +1213,7 @@ fn lift_inlined_call<'a>(
                 aarch64_ir::BranchTarget::Block(taken_edge),
                 cont_id,
             )?;
-            state.reset(edge_flags.unwrap_or_else(FlagState::new));
+            state.reset(edge_flags.unwrap_or_else(|| FlagState::new_with_apflg(options.hardware_apflg)));
             state.seed_ymm_high_zeros(saved_ymm);
             state.seed_stack_derived(saved_stack);
             seg_ir_start = block.current_instruction_count();
@@ -1435,6 +1440,7 @@ mod tests {
             x87_precision_guard: None,
             x87_fast_stack: false,
             x87_fast_stack_ext80: false,
+            hardware_apflg: false,
         }
     }
 
@@ -1606,5 +1612,35 @@ mod tests {
         ir.memory_access(memory.access())
             .expect("memory access")
             .order()
+    }
+
+    #[test]
+    fn rdsspd_and_rdsspq_lift_as_nops_without_writing_destination_or_flags() {
+        for bytes in [
+            &[0xf3, 0x0f, 0x1e, 0xc8][..],       // rdsspd eax
+            &[0xf3, 0x48, 0x0f, 0x1e, 0xc8][..], // rdsspq rax
+        ] {
+            let mut decoder = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::AMD);
+            let instruction = decoder.decode();
+            assert!(matches!(
+                instruction.code(),
+                iced_x86::Code::Rdsspd_r32 | iced_x86::Code::Rdsspq_r64
+            ));
+            let blocks = [DecodedBlock::new(
+                core::slice::from_ref(&instruction),
+                BlockEntry::Primary,
+            )];
+            let ir = match lift(GuestMode::X86_64, options(), &blocks) {
+                Ok(ir) => ir,
+                Err(err) => panic!("lift failed for {:?}: {err:?}", instruction.code()),
+            };
+            let opcodes: Vec<_> = ir.instructions().map(|(_, inst)| inst.opcode()).collect();
+            assert!(
+                opcodes.is_empty(),
+                "expected no-op IR for {:?}, got {opcodes:?}:\n{}",
+                instruction.code(),
+                ir.display()
+            );
+        }
     }
 }

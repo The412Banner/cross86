@@ -662,7 +662,7 @@ impl CounterScale {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 #[repr(transparent)]
-pub struct Aarch64Features(u16);
+pub struct Aarch64Features(u32);
 
 impl Aarch64Features {
     pub const BASELINE: Self = Self::LSE;
@@ -682,6 +682,10 @@ impl Aarch64Features {
     pub const WFXT: Self = Self(1 << 13);
     pub const AVOID_LDAPUR: Self = Self(1 << 14);
     pub const LSE2: Self = Self(1 << 15);
+    pub const HARDWARE_TSO: Self = Self(1 << 16);
+    pub const JSCVT: Self = Self(1 << 17);
+    pub const APPLE_APFLG: Self = Self(1 << 18);
+    pub const APPLE_AFPCR: Self = Self(1 << 19);
 
     #[must_use]
     pub const fn union(self, other: Self) -> Self {
@@ -691,6 +695,13 @@ impl Aarch64Features {
     #[must_use]
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
+    }
+
+    #[must_use]
+    pub const fn has_apple_apflg(self) -> bool {
+        self.contains(Self::APPLE_APFLG)
+            && self.contains(Self::FLAGM)
+            && self.contains(Self::FLAGM2)
     }
 }
 
@@ -838,10 +849,14 @@ impl CompileConfig {
         reserve_result: bool,
     ) -> Result<Self, CompileError> {
         let native_flags = bindings.flags();
-        let fixed_gprs = bindings
-            .fixed_gprs()
-            .with(native_flags.pf())
-            .with(native_flags.af());
+        let fixed_gprs = if self.features.has_apple_apflg() {
+            bindings.fixed_gprs()
+        } else {
+            bindings
+                .fixed_gprs()
+                .with(native_flags.pf())
+                .with(native_flags.af())
+        };
         let mut unavailable_gprs = self.gprs.scratch.with(self.state_base);
         if reserve_result {
             unavailable_gprs.insert(self.result);

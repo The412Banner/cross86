@@ -344,7 +344,12 @@ impl Allocation {
         let representatives = layout.representatives();
         let retained_count = layout.instruction_count();
         let flags = bindings.flags();
-        let fixed_gprs = bindings.fixed_gprs().with(flags.pf()).with(flags.af());
+        let hardware_apflg = config.features.has_apple_apflg();
+        let fixed_gprs = if hardware_apflg {
+            bindings.fixed_gprs()
+        } else {
+            bindings.fixed_gprs().with(flags.pf()).with(flags.af())
+        };
         let fixed_vectors = bindings.fixed_vectors();
 
         let OperandInfo {
@@ -364,6 +369,7 @@ impl Allocation {
             layout,
             bindings,
             config.precise_fault_flags,
+            hardware_apflg,
             pool,
         )?;
         let value_count = superblock.value_count();
@@ -1071,6 +1077,7 @@ struct BlockAllocator<'a> {
     gprs: &'a mut RegisterFile<GprClass>,
     vectors: &'a mut RegisterFile<VectorClass>,
     native_flags: super::NativeFlags,
+    hardware_apflg: bool,
     available_gprs: &'a mut [u32],
     available_vectors: &'a mut [u32],
     live_ins: &'a [(StaticRegister, ValueId)],
@@ -1132,7 +1139,7 @@ impl<'a> BlockAllocator<'a> {
                 preferences,
                 static_accesses,
                 block_static_accesses,
-                fault_flag_gprs: if config.precise_fault_flags {
+                fault_flag_gprs: if config.precise_fault_flags || config.features.has_apple_apflg() {
                     RegisterSet::EMPTY
                 } else {
                     RegisterSet::EMPTY
@@ -1143,6 +1150,7 @@ impl<'a> BlockAllocator<'a> {
             gprs,
             vectors,
             native_flags: config.flags(),
+            hardware_apflg: config.features.has_apple_apflg(),
             available_gprs,
             available_vectors,
             live_ins,
@@ -1179,7 +1187,8 @@ impl<'a> BlockAllocator<'a> {
             let (input_start, input_end) = self.input_range(position)?;
             let props = instruction.properties();
             let mut protected_gprs = RegisterSet::EMPTY;
-            if props.contains(OpProperties::MAY_FAULT)
+            if !self.hardware_apflg
+                && props.contains(OpProperties::MAY_FAULT)
                 && let Some(flags) = self.superblock.instruction_recovery_flags(instruction)
             {
                 let native_mask = flags.native_mask();

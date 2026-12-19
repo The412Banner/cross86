@@ -156,6 +156,10 @@ define_env_schema! {
         overrides.patch.translation.use_hardware_tso = Some(parse_bool(value)?);
         Ok(())
     },
+    "CROSS86_USE_HARDWARE_APFLG" => |overrides, value| {
+        overrides.patch.translation.use_hardware_apflg = Some(parse_bool(value)?);
+        Ok(())
+    },
     "CROSS86_VECTOR_TSO_MODE" => |overrides, value| {
         overrides.patch.translation.vector_tso_mode = Some(parse_named(
             value,

@@ -347,6 +347,9 @@ pub struct TranslationOptions {
     pub tso_mode: TsoMode,
     /// Prefer host hardware TSO when the frontend can enable it for this process.
     pub use_hardware_tso: bool,
+    /// Prefer Apple Silicon hardware AF/PF (ACTLR_EL1[4] / APFLG) when runtime
+    /// four-gate probing confirms hardware support and signal preservation.
+    pub use_hardware_apflg: bool,
     /// Allow the Linux loader to start with private memory. The active
     /// ordering is part of the translation context for each compiled unit.
     pub adaptive_tso: bool,
@@ -383,6 +386,7 @@ impl TranslationOptions {
     {
         visit("tso_mode", self.tso_mode.reflect_name());
         visit("use_hardware_tso", bool_name(self.use_hardware_tso));
+        visit("use_hardware_apflg", bool_name(self.use_hardware_apflg));
         visit("adaptive_tso", bool_name(self.adaptive_tso));
         visit("vector_tso_mode", self.vector_tso_mode.reflect_name());
         visit("x87_precision", self.x87_precision.reflect_name());
@@ -420,7 +424,7 @@ impl TranslationOptions {
         let mut bytes = [0_u8; 40];
         bytes[0..6].copy_from_slice(b"c86op2");
         bytes[6] = self.tso_mode as u8;
-        bytes[7] = u8::from(self.use_hardware_tso);
+        bytes[7] = u8::from(self.use_hardware_tso) | (u8::from(self.use_hardware_apflg) << 1);
         bytes[8] = self.vector_tso_mode as u8;
         bytes[9] = self.x87_precision as u8;
         bytes[10..18].copy_from_slice(&self.tsc.counter_to_guest.multiplier.to_le_bytes());
@@ -448,6 +452,7 @@ impl TranslationOptions {
         Self {
             tso_mode: TsoMode::AcqRel,
             use_hardware_tso: true,
+            use_hardware_apflg: true,
             adaptive_tso: true,
             vector_tso_mode: VectorTsoMode::MatchTso,
             x87_precision: X87Precision::Extended,
@@ -470,6 +475,14 @@ impl TranslationOptions {
         if self.use_hardware_tso {
             self.tso_mode = TsoMode::Relaxed;
         }
+        self
+    }
+
+    /// Applies the result of frontend-specific Apple Silicon APFLG negotiation.
+    #[must_use]
+    #[inline]
+    pub const fn with_hardware_apflg_enabled(mut self, enabled: bool) -> Self {
+        self.use_hardware_apflg = self.use_hardware_apflg && enabled;
         self
     }
 }
