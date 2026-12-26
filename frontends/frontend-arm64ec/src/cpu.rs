@@ -38,6 +38,7 @@ pub struct SystemCpuInformation {
 }
 
 pub struct ProcessorInfo {
+    maximum_processors: u16,
     present_features: u64,
 }
 
@@ -111,7 +112,10 @@ impl ProcessorInfo {
             has(leaf7.ebx, 8),
         );
 
-        Self { present_features }
+        Self {
+            maximum_processors: ((leaf1.ebx >> 16) & 0xff).max(1) as u16,
+            present_features,
+        }
     }
 
     pub const fn is_present(&self, feature: u32) -> bool {
@@ -127,6 +131,7 @@ impl ProcessorInfo {
         info.architecture = PROCESSOR_ARCHITECTURE_AMD64;
         info.level = PROCESSOR_LEVEL;
         info.revision = PROCESSOR_REVISION;
+        info.maximum_processors = self.maximum_processors;
     }
 }
 
@@ -193,5 +198,30 @@ const fn has(value: u32, bit: u32) -> bool {
 fn set_present(features: &mut u64, feature: u32, present: bool) {
     if present {
         *features |= 1_u64 << feature;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use backend_aarch64::TscClock;
+
+    use super::*;
+
+    #[test]
+    fn update_sets_maximum_processors_from_leaf_1() {
+        for (cores, expected) in [(0, 1), (1, 1), (9, 9), (256, 255)] {
+            let cpuid = CpuidTable::new(HostFeatures::empty(), cores, TscClock::raw());
+            let mut info = SystemCpuInformation {
+                architecture: 0,
+                level: 0,
+                revision: 0,
+                maximum_processors: u16::MAX,
+                feature_bits: 0,
+            };
+            ProcessorInfo::from_cpuid(&cpuid).update(&mut info);
+            assert_eq!(info.maximum_processors, expected, "cores={cores}");
+            assert_eq!(info.level, 21);
+            assert_eq!(info.revision, 1);
+        }
     }
 }

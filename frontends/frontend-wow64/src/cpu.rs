@@ -37,6 +37,7 @@ const CPU_FEATURE_AVX2: u32 = 0x8000_0000;
 pub struct ProcessorInfo {
     level: u16,
     revision: u16,
+    maximum_processors: u16,
     feature_bits: u32,
     present_features: u64,
 }
@@ -114,6 +115,7 @@ impl ProcessorInfo {
         Self {
             level: family as u16,
             revision: revision as u16,
+            maximum_processors: ((leaf1.ebx >> 16) & 0xff).max(1) as u16,
             feature_bits,
             present_features,
         }
@@ -123,10 +125,11 @@ impl ProcessorInfo {
         feature < u64::BITS && self.present_features & (1_u64 << feature) != 0
     }
 
-    pub const fn update(self, info: &mut SystemCpuInformation) {
+    pub const fn update(&self, info: &mut SystemCpuInformation) {
         info.processor_architecture = PROCESSOR_ARCHITECTURE_INTEL;
         info.processor_level = self.level;
         info.processor_revision = self.revision;
+        info.maximum_processors = self.maximum_processors;
         info.processor_feature_bits = self.feature_bits;
     }
 }
@@ -166,5 +169,28 @@ fn add_feature(features: &mut u32, present: bool, feature: u32) {
 fn set_present(features: &mut u64, feature: u32, present: bool) {
     if present {
         *features |= 1_u64 << feature;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use backend_aarch64::TscClock;
+
+    use super::*;
+
+    #[test]
+    fn update_sets_maximum_processors_from_leaf_1() {
+        for (cores, expected) in [(0, 1), (1, 1), (9, 9), (256, 255)] {
+            let cpuid = CpuidTable::new(HostFeatures::empty(), cores, TscClock::raw());
+            let mut info = SystemCpuInformation {
+                processor_architecture: 0,
+                processor_level: 0,
+                processor_revision: 0,
+                maximum_processors: u16::MAX,
+                processor_feature_bits: 0,
+            };
+            ProcessorInfo::from_cpuid(&cpuid).update(&mut info);
+            assert_eq!(info.maximum_processors, expected, "cores={cores}");
+        }
     }
 }
