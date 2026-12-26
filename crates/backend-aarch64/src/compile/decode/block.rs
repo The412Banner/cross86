@@ -57,6 +57,17 @@ impl DecodedBlock {
         self.stop
     }
 
+    pub(super) const fn external_fallthrough(&self) -> bool {
+        match self.stop {
+            DecodeStop::Control | DecodeStop::Boundary => false,
+            DecodeStop::ExternalFallthrough | DecodeStop::Budget | DecodeStop::EndOfRange => true,
+        }
+    }
+
+    pub(super) fn end_at_boundary(&mut self) -> DecodeStop {
+        core::mem::replace(&mut self.stop, DecodeStop::Boundary)
+    }
+
     pub(super) const fn inlined_call(&self) -> Option<usize> {
         if self.inlined_call == NO_INLINED_CALL {
             None
@@ -125,8 +136,7 @@ impl DecodedBlock {
         self.instructions.end = instruction_start;
         let end = self.end;
         self.end = guest_rip;
-        let stop = self.stop;
-        self.stop = DecodeStop::Boundary;
+        let stop = self.end_at_boundary();
         let code = self.code.as_mut().map(|code| {
             let offset = usize::try_from(guest_rip - self.start)
                 .unwrap_or_else(|_| unreachable!("decoded block offsets fit usize"));
@@ -1014,6 +1024,59 @@ const fn is_prefix(byte: u8, bitness: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced_x86::Mnemonic;
+
+    #[test]
+    fn detects_implicit_conditional_and_explicit_memory_writes() {
+        let stores: &[(Mnemonic, &[u8])] = &[
+            (Mnemonic::Push, &[0x50]),
+            (Mnemonic::Pop, &[0x8f, 0x00]),
+            (Mnemonic::Enter, &[0xc8, 0x10, 0, 0]),
+            (Mnemonic::Call, &[0xe8, 0, 0, 0, 0]),
+            (Mnemonic::Call, &[0xff, 0x10]),
+            (Mnemonic::Xchg, &[0x87, 0x08]),
+            (Mnemonic::Cmpxchg, &[0xf0, 0x0f, 0xb1, 0x08]),
+            (Mnemonic::Cmpxchg8b, &[0x0f, 0xc7, 0x08]),
+            (Mnemonic::Movsb, &[0xf3, 0xa4]),
+            (Mnemonic::Stosd, &[0xf3, 0xab]),
+            (Mnemonic::Maskmovdqu, &[0x66, 0x0f, 0xf7, 0xc1]),
+            (Mnemonic::Vmaskmovps, &[0xc4, 0xe2, 0x71, 0x2e, 0x00]),
+            (Mnemonic::Xsave, &[0x0f, 0xae, 0x20]),
+            (Mnemonic::Fxsave, &[0x0f, 0xae, 0x00]),
+            (Mnemonic::Stmxcsr, &[0x0f, 0xae, 0x18]),
+            (Mnemonic::Fnstcw, &[0xd9, 0x38]),
+            (Mnemonic::Fnstsw, &[0xdd, 0x38]),
+            (Mnemonic::Fnstenv, &[0xd9, 0x30]),
+            (Mnemonic::Fnsave, &[0xdd, 0x30]),
+            (Mnemonic::Fist, &[0xdb, 0x10]),
+            (Mnemonic::Fistp, &[0xdb, 0x18]),
+            (Mnemonic::Fisttp, &[0xdb, 0x08]),
+            (Mnemonic::Fst, &[0xd9, 0x10]),
+            (Mnemonic::Fstp, &[0xd9, 0x18]),
+        ];
+        for bits in [32, 64] {
+            for &(mnemonic, bytes) in stores {
+                let inst = Decoder::new(bits, bytes, DecoderOptions::AMD).decode();
+                assert_eq!(inst.mnemonic(), mnemonic);
+                assert!(writes_memory(&inst), "{bits}-bit {:?}", inst.code());
+            }
+        }
+    }
+
+    #[test]
+    fn branches_and_memory_divisors_do_not_write_memory() {
+        for bytes in [
+            [0x75, 0xfe],
+            [0xe2, 0xfe],
+            [0xeb, 0xfe],
+            [0xf7, 0x30],
+            [0xf7, 0x38],
+        ] {
+            let inst = Decoder::new(64, &bytes, DecoderOptions::AMD).decode();
+            assert!(!inst.is_invalid());
+            assert!(!writes_memory(&inst), "{:?}", inst.code());
+        }
+    }
 
     #[test]
     fn invalid_lock_decodes_as_invalid_opcode_trap() {

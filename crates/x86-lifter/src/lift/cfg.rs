@@ -419,6 +419,13 @@ pub(super) fn divide_size(
 }
 
 fn direct_target(cfg: &Cfg<'_>, block: usize, rip: u64) -> Target {
+    let exit = Target::Exit {
+        reason: ExitReason::Direct,
+        value: ExitValue::Guest(rip),
+    };
+    if cfg.blocks[block].exits_at_fallthrough(rip) {
+        return exit;
+    }
     let next = cfg.blocks.get(block + 1).and_then(|block| block.start());
     match next
         .filter(|&next| next == rip)
@@ -426,10 +433,7 @@ fn direct_target(cfg: &Cfg<'_>, block: usize, rip: u64) -> Target {
         .or_else(|| cfg.find(rip))
     {
         Some(block) => Target::Block(block),
-        None => Target::Exit {
-            reason: ExitReason::Direct,
-            value: ExitValue::Guest(rip),
-        },
+        None => exit,
     }
 }
 
@@ -453,6 +457,67 @@ mod tests {
     use iced_x86::{Decoder, DecoderOptions};
 
     use super::*;
+    use crate::lift::BlockEntry;
+
+    #[test]
+    fn external_fallthrough_exits_even_when_the_next_block_is_primary() -> Result<(), LiftError> {
+        let bytes = [0x89, 0x03, 0xeb, 0xfc];
+        let mut decoder = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::AMD);
+        let store = [decoder.decode()];
+        let jump = [decoder.decode()];
+        let blocks = [
+            DecodedBlock::new(&store, BlockEntry::Internal).with_external_fallthrough(true),
+            DecodedBlock::new(&jump, BlockEntry::Primary),
+        ];
+        let cfg = Cfg::build(&blocks, GuestMode::X86_64, SoftwareInterruptAbi::Linux)?;
+        assert!(matches!(
+            cfg.flow(0)?,
+            Flow::Jump {
+                target: Target::Exit {
+                    reason: ExitReason::Direct,
+                    value: ExitValue::Guest(0x1002),
+                },
+                transfer: Transfer::None,
+            }
+        ));
+        assert!(matches!(
+            cfg.flow(1)?,
+            Flow::Jump {
+                target: Target::Block(0),
+                ..
+            }
+        ));
+        let mut polls = [false; 2];
+        cfg.mark_loop_polls(&mut polls);
+        assert_eq!(polls, [true, false]);
+        Ok(())
+    }
+
+    #[test]
+    fn external_fallthrough_keeps_distinct_taken_targets_internal() -> Result<(), LiftError> {
+        for opcode in [0x75, 0xe2] {
+            let bytes = [opcode, 0xfe, 0xc3];
+            let mut decoder = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::AMD);
+            let branch = [decoder.decode()];
+            let ret = [decoder.decode()];
+            let blocks = [
+                DecodedBlock::new(&branch, BlockEntry::Primary).with_external_fallthrough(true),
+                DecodedBlock::new(&ret, BlockEntry::Alternate),
+            ];
+            let cfg = Cfg::build(&blocks, GuestMode::X86_64, SoftwareInterruptAbi::Linux)?;
+            assert!(matches!(
+                cfg.flow(0)?,
+                Flow::Branch {
+                    taken: Target::Block(0),
+                    skipped: Target::Exit {
+                        reason: ExitReason::Direct,
+                        value: ExitValue::Guest(0x1002),
+                    },
+                }
+            ));
+        }
+        Ok(())
+    }
 
     #[test]
     fn windows_int2e_uses_software_interrupt_syscall_semantics() {

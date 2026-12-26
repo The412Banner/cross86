@@ -1294,7 +1294,7 @@ mod tests {
     };
     use alloc::ffi::CString;
     use backend_aarch64::{HostFeatures, TranslationOptions};
-    use runtime::code::CodeHeapConfig;
+    use runtime::code::{BlockBudget, CodeHeapConfig};
     use runtime::execution::EngineConfig;
     use runtime::frontend::GuestMode;
 
@@ -1313,6 +1313,76 @@ mod tests {
         process: LinuxProcess,
     ) -> LinuxProcessRunner<'a, LinuxBackend> {
         LinuxProcessRunner::new(runtime.engine(), runtime.backend().as_ref(), process)
+    }
+
+    #[test]
+    fn smc_backward_retranslation() {
+        let body = [
+            0xb8, 0x11, 0, 0, 0, 0x85, 0xc9, 0x74, 0x0b, 0x80, 0x35, 0xf1, 0xff, 0xff, 0xff, 0x33,
+            0xff, 0xc9, 0xeb, 0xec, 0xc3,
+        ];
+        for block_limit in [2, 3, 8] {
+            let process = LinuxProcess::new(GuestMode::X86_64);
+            let size = process.host_page_size();
+            let base = process
+                .map_anonymous(
+                    None,
+                    size,
+                    MappingPerms::READ | MappingPerms::WRITE | MappingPerms::EXEC,
+                    None,
+                )
+                .unwrap_or_else(|err| panic!("map code: {err}"));
+            let done = base + body.len() as u64;
+            let stack = base + size - 8;
+            process
+                .write_memory(base, &body)
+                .and_then(|()| process.write_memory(done, &[0xcc]))
+                .and_then(|()| process.write_memory(stack, &done.to_le_bytes()))
+                .unwrap_or_else(|err| panic!("write guest memory: {err}"));
+            let runtime = LinuxRuntime::new(
+                process,
+                HostFeatures::default(),
+                TranslationOptions::default(),
+                EngineConfig::default().with_block_budget(BlockBudget {
+                    block_limit,
+                    ..BlockBudget::DEFAULT
+                }),
+                CodeHeapConfig::default(),
+            );
+            let mut runner = runtime.new_runner();
+            for (iterations, expected) in [(0, 0x11), (31, 0x22), (32, 0x22), (1, 0x11)] {
+                let mut guest = GuestContext::default();
+                guest.gpr[Gpr::Rcx.index()] = iterations;
+                guest.gpr[Gpr::Rsp.index()] = stack;
+                guest.rip = base;
+                let state = runner
+                    .run_until_block(&mut guest)
+                    .unwrap_or_else(|err| panic!("run guest: {err:?}"));
+                let LinuxRunState::Fault(result) = state else {
+                    panic!("expected breakpoint after ret, got {state:?}");
+                };
+                assert_eq!(
+                    result
+                        .synchronous_fault
+                        .and_then(|fault| fault.trap_vector()),
+                    Some(TrapVector::Bp)
+                );
+                let engine = runtime.engine();
+                if iterations == 0 {
+                    assert!(engine.has_smc_write_guard(base));
+                } else {
+                    assert_eq!(
+                        engine.with_smc_tracker(|tracker| tracker.requires_code_validation(base)),
+                        Some(true)
+                    );
+                }
+                assert_eq!(
+                    guest.gpr[Gpr::Rax.index()],
+                    expected,
+                    "block_limit={block_limit}, iterations={iterations}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -2099,9 +2099,14 @@ struct SplitCode<'a> {
     code: Code<'a>,
     split: u64,
     tail: Result<(), FrontendMemoryError>,
+    guarded_tail: bool,
 }
 
 impl CodeSource for SplitCode<'_> {
+    fn target_requires_code_validation(&self, guest_rip: u64) -> bool {
+        self.guarded_tail && guest_rip >= self.split
+    }
+
     fn query_executable_range(
         &self,
         guest_rip: u64,
@@ -2143,6 +2148,7 @@ fn compile_split(
             code: Code { rip, bytes },
             split: rip + split as u64,
             tail,
+            guarded_tail: false,
         },
     )
 }
@@ -2219,6 +2225,139 @@ fn guarded_decode_stops_after_first_memory_write() {
     assert_eq!(version.ranges()[0].bytes(), &bytes[..7]);
     assert_eq!(output.entrypoints()[0].linked_offset, 12);
     assert_eq!(output.entrypoints().len(), 1);
+}
+
+#[test]
+fn guarded_backward_store_exits_to_the_primary_entry() -> Result<(), crate::BackendError> {
+    use aarch64_ir::{ExitReason, ExitTarget, TerminatorKind};
+
+    let bytes = [
+        0xb8, 0x11, 0, 0, 0, 0x85, 0xc9, 0x74, 0x0b, 0x80, 0x35, 0xf1, 0xff, 0xff, 0xff, 0x33,
+        0xff, 0xc9, 0xeb, 0xec, 0xc3,
+    ];
+    let request = CompileRequest::new(0x1010)
+        .with_code_validation(CodeValidation::Entry)
+        .with_budget(BlockBudget {
+            instruction_limit: 32,
+            block_limit: 8,
+        });
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    let source = Code {
+        rip: 0x1000,
+        bytes: &bytes,
+    };
+    let compiler = backend.compiler();
+    let ir = compiler.lift(request, &source)?;
+    let store = ir
+        .blocks()
+        .filter_map(|(_, block)| block.terminator())
+        .find(|term| {
+            term.source()
+                .and_then(|id| ir.source(id))
+                .is_some_and(|source| source.ip() == 0x1009)
+        });
+    assert_eq!(
+        store.map(|term| term.kind()),
+        Some(TerminatorKind::Exit {
+            reason: ExitReason::Direct,
+            target: ExitTarget::Guest(0x1010),
+        })
+    );
+
+    let output = compiler.compile(request, &source)?;
+    assert_eq!(output.instruction_count, 7);
+    let [entry] = output.entrypoints() else {
+        panic!("expected only the guarded primary entry");
+    };
+    assert_eq!(entry.guest_rip, 0x1010);
+    assert!(entry.allow_direct_link());
+    assert_eq!(entry.cache_offset, entry.linked_offset);
+    assert_eq!(entry.linked_offset, 12);
+    assert!(entry.linked_offset < output.body_word_offset() * 4);
+    let [link] = output.pending_links.as_slice() else {
+        panic!("expected a single link from the store");
+    };
+    assert_eq!(link.exit_rip, 0x1009);
+    assert_eq!(link.exit_tag, runtime::execution::ExitTag::Fallthrough);
+    assert_eq!(link.target_rip, entry.guest_rip);
+    let unchecked =
+        compiler.compile(request.with_code_validation(CodeValidation::None), &source)?;
+    assert!(unchecked.pending_links.is_empty());
+    Ok(())
+}
+
+#[test]
+fn budget_and_range_cuts_exit_to_an_existing_block() -> Result<(), crate::BackendError> {
+    for bytes in [
+        &[0x90, 0xeb, 0xfd][..],
+        &[0xeb, 0, 0xeb, 0xfc],
+        &[0x75, 0, 0xeb, 0xfc],
+    ] {
+        let split = bytes.len() - 2;
+        let primary = 0x1000 + split as u64;
+        let request = CompileRequest::new(primary);
+        let budget = compile_request(
+            bytes,
+            request.with_budget(BlockBudget {
+                instruction_limit: 2,
+                block_limit: 8,
+            }),
+        );
+        assert!(budget.cut_at_budget());
+        let range = compile_split(bytes, split, Ok(()), request)?;
+        assert!(!range.cut_at_budget());
+        for output in [budget, range] {
+            let [link] = output.pending_links.as_slice() else {
+                panic!("expected a direct exit at the decode limit");
+            };
+            assert_eq!((link.exit_rip, link.target_rip), (0x1000, primary));
+        }
+        assert!(compile_request(bytes, request).pending_links.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn division_fallthrough_obeys_target_validation() -> Result<(), crate::BackendError> {
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    for divisor in [0x30, 0x38] {
+        let bytes = [0xf7, divisor, 0xc3];
+        for (validation, guarded_tail, external) in [
+            (CodeValidation::None, false, false),
+            (CodeValidation::Entry, false, false),
+            (CodeValidation::None, true, true),
+            (CodeValidation::Entry, true, false),
+        ] {
+            let source = SplitCode {
+                code: Code {
+                    rip: 0x1000,
+                    bytes: &bytes,
+                },
+                split: 0x1002,
+                tail: Ok(()),
+                guarded_tail,
+            };
+            let request = CompileRequest::new(0x1000).with_code_validation(validation);
+            let output = backend.compiler().compile(request, &source)?;
+            if external {
+                assert_eq!(output.instruction_count, 1);
+                assert_eq!(output.pending_links.len(), 1);
+                assert_eq!(output.pending_links[0].target_rip, source.split);
+            } else {
+                assert_eq!(output.instruction_count, 2);
+                assert!(output.pending_links.is_empty());
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

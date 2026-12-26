@@ -121,7 +121,8 @@ impl DecodedSuperBlock {
                 block.instructions(&self.instructions),
                 block.memory_orders(memory_orders),
                 entry,
-            );
+            )
+            .with_external_fallthrough(block.external_fallthrough());
             if has_inlined {
                 lifted.with_inlined_call(block.inlined_call().map(|index| &inlined_calls[index]))
             } else {
@@ -406,6 +407,9 @@ fn relax_read_only_loads(
         let is_entry = |block: &DecodedBlock| decoded.entrypoints.contains(block.start());
         let find_block = |rip: u64| blocks.binary_search_by_key(&rip, DecodedBlock::start).ok();
         for block in blocks {
+            if block.external_fallthrough() {
+                continue;
+            }
             let slice = block.instructions(instructions);
             let Some(last) = slice.last() else {
                 continue;
@@ -443,6 +447,9 @@ fn relax_read_only_loads(
             changed = false;
             rounds += 1;
             for (bi, block) in blocks.iter().enumerate() {
+                if block.external_fallthrough() {
+                    continue;
+                }
                 let (mut cur_bases, mut cur_bounds) = if is_entry(block) || pred_counts[bi] == 0 {
                     ([None; 16], [None; 16])
                 } else {
@@ -1705,6 +1712,7 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
                     && (self.request.code_validation != CodeValidation::None
                         || !self.block_decoder.requires_code_validation(next_ip))
                 {
+                    self.blocks[index].end_at_boundary();
                     self.add_successor(next_ip, next_ip);
                 }
             }
@@ -2506,6 +2514,29 @@ mod tests {
         assert_eq!(decoded.instruction_count, 3);
         assert_eq!(decoded.blocks.len(), 2);
         assert!(decoded.entrypoints.contains(0x1005));
+    }
+
+    #[test]
+    fn split_guarded_store_keeps_only_the_head_fallthrough_internal() -> Result<(), BackendError> {
+        let bytes = [0x74, 0x03, 0x90, 0x89, 0x01, 0xeb, 0xfc];
+        let decoded = decode(
+            CompileRequest::new(0x1000).with_code_validation(CodeValidation::Entry),
+            &Code {
+                start: 0x1000,
+                bytes: &bytes,
+            },
+            &mut Vec::new(),
+            Vec::new(),
+        )?;
+        assert_eq!(decoded.blocks.len(), 4);
+        let head = &decoded.blocks[1];
+        let tail = &decoded.blocks[2];
+        assert_eq!((head.start(), head.end()), (0x1002, 0x1003));
+        assert_eq!((tail.start(), tail.end()), (0x1003, 0x1005));
+        assert_eq!(head.stop(), DecodeStop::Boundary);
+        assert_eq!(tail.stop(), DecodeStop::ExternalFallthrough);
+        assert_eq!(decoded.blocks[3].start(), tail.end());
+        Ok(())
     }
 
     #[test]
