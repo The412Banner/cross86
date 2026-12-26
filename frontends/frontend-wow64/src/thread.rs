@@ -19,7 +19,7 @@ use runtime::{EngineThread, ExecutionResult};
 use spin::Mutex;
 
 use crate::abi::{
-    NativeContext, UnixCallFrame, WOW64_CONTEXT_ALL, WOW64_CONTEXT_CONTROL,
+    SimulationFrame, UnixCallFrame, WOW64_CONTEXT_ALL, WOW64_CONTEXT_CONTROL,
     WOW64_CONTEXT_EXTENDED_REGISTERS, WOW64_CONTEXT_FLOATING_POINT, WOW64_CONTEXT_INTEGER,
     WOW64_CONTEXT_SEGMENTS, WOW64_CONTEXT_XSTATE, Wow64Context, Wow64FloatingSaveArea,
     XSTATE_MASK_AVX, XStateHeader, YmmHigh,
@@ -32,7 +32,6 @@ use crate::process::{Backend, Process};
 const TLS_CACHED_CALLRET: usize = 15;
 const TLS_THREAD_STATE: usize = 16;
 const TLS_THREAD_CONTROL: usize = 17;
-const TLS_ENTRY_CONTEXT: usize = 18;
 const GUEST_ACTIVE: u32 = 1;
 const PAUSE_REQUESTED: u32 = 2;
 const DEFER_UNIT: u32 = 4;
@@ -319,8 +318,7 @@ impl ThreadState {
         unsafe { store_floating_state(&mut self.context, buffer) };
     }
 
-    pub fn simulate(&mut self, entry: *mut NativeContext) {
-        // Native dispatch may re-enter after abandoning an earlier JIT frame.
+    pub fn simulate(&mut self, entry: &mut SimulationFrame) {
         self.control.state.leave_guest();
         self.control.state.enter_guest();
         if !self.load_cpu_area() {
@@ -337,7 +335,6 @@ impl ThreadState {
             if self.control.state.pause_requested() {
                 break;
             }
-            set_entry_context(entry);
             self.host_exception = None;
             let code_write_retry = self.runner.code_write_retry_pending();
             let trap_flag_single_step = self.context.rflags_system & RFLAGS_TF != 0;
@@ -364,11 +361,14 @@ impl ThreadState {
                 break;
             }
         }
-        set_entry_context(entry);
         self.publish_context();
         self.control.state.leave_guest();
         if self.context.runtime.fault.is_generated() {
-            crate::exception::raise_guest_fault();
+            crate::exception::raise_guest_fault(
+                entry,
+                &mut self.context,
+                self.host_exception.take(),
+            );
         }
     }
 
@@ -419,12 +419,6 @@ impl ThreadState {
                 let Some(fault) = synchronous_fault else {
                     return false;
                 };
-                if crate::exception::is_fast_fail(fault) {
-                    self.context.rip = exit.rip;
-                    self.publish_context();
-                    self.control.state.leave_guest();
-                    crate::exception::raise_fast_fail(&self.context);
-                }
                 self.context.rip = if crate::exception::is_debug_service_trap(fault) {
                     exit.rip.wrapping_add(u64::from(exit.reserved.max(2)) + 1)
                 } else {
@@ -831,34 +825,6 @@ pub fn suspend(target: crate::abi::Handle, count: *mut u32) -> crate::abi::NtSta
         return ntdll::suspend_thread(target, count);
     };
     control.suspend(target, count, SUSPEND_WAIT_RETRIES)
-}
-
-pub struct EntryContextGuard {
-    previous: *mut NativeContext,
-}
-
-impl Drop for EntryContextGuard {
-    fn drop(&mut self) {
-        set_entry_context(self.previous);
-    }
-}
-
-/// Keep the enclosing simulation frame across reentrant Wine callbacks.
-#[must_use]
-pub fn enter_context(context: *mut NativeContext) -> EntryContextGuard {
-    let previous = entry_context();
-    set_entry_context(context);
-    EntryContextGuard { previous }
-}
-
-pub fn set_entry_context(context: *mut NativeContext) {
-    unsafe {
-        write_tls(TLS_ENTRY_CONTEXT, context as usize);
-    }
-}
-
-pub fn entry_context() -> *mut NativeContext {
-    unsafe { read_tls(TLS_ENTRY_CONTEXT) as *mut NativeContext }
 }
 
 fn process() -> &'static Process {

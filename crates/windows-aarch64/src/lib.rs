@@ -10,6 +10,7 @@ pub mod xstate;
 
 use core::ffi::c_void;
 use core::ptr;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use backend_aarch64::HostFeatures;
 
@@ -375,6 +376,68 @@ fn wine_cpu_tuning() -> Option<HostFeatures> {
     HostFeatures::cpu_tuning(core::str::from_utf8(&bytes).ok()?)
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CacheLineInfo {
+    pub dcache_line: usize,
+    pub icache_line: usize,
+    pub idc: bool,
+    pub dic: bool,
+}
+
+impl CacheLineInfo {
+    #[must_use]
+    pub const fn from_ctr_el0(ctr: u64) -> Option<Self> {
+        if ctr == 0 {
+            return None;
+        }
+        Some(Self {
+            dcache_line: 4 << ((ctr >> 16) & 0xf),
+            icache_line: 4 << (ctr & 0xf),
+            idc: ctr & (1 << 28) != 0,
+            dic: ctr & (1 << 29) != 0,
+        })
+    }
+}
+
+const CTR_UNREAD: u64 = u64::MAX;
+
+fn cached_ctr_el0(cache: &AtomicU64, read: impl FnOnce() -> u64) -> u64 {
+    let value = cache.load(Ordering::Relaxed);
+    if value != CTR_UNREAD {
+        return value;
+    }
+    static INIT: spin::Mutex<()> = spin::Mutex::new(());
+    let _guard = INIT.lock();
+    let value = cache.load(Ordering::Relaxed);
+    if value != CTR_UNREAD {
+        return value;
+    }
+    let value = read();
+    cache.store(value, Ordering::Relaxed);
+    value
+}
+
+#[must_use]
+#[inline]
+pub fn ctr_el0() -> u64 {
+    static CTR: AtomicU64 = AtomicU64::new(CTR_UNREAD);
+    cached_ctr_el0(&CTR, || {
+        #[cfg(target_os = "windows")]
+        {
+            RegistryKey::open(PROCESSOR_KEY).map_or(0, |key| key.qword(b"CP 5801"))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            0
+        }
+    })
+}
+
+#[must_use]
+pub fn cache_line_info() -> Option<CacheLineInfo> {
+    CacheLineInfo::from_ctr_el0(ctr_el0())
+}
+
 fn decode_host_registers(registers: &HostRegisters) -> HostFeatures {
     let midr = registers.midr as u32;
     let mut features = HostFeatures::for_cpu(midr >> 24, (midr >> 4) & 0xfff);
@@ -485,7 +548,7 @@ impl RegistryKey {
         let attributes = ObjectAttributes::new(&name);
         let mut key = ptr::null_mut();
         let status = unsafe { NtOpenKey(&mut key, KEY_READ, &attributes) };
-        (status >= 0 && !key.is_null()).then_some(Self(key))
+        (status >= 0 && !key.is_null()).then(|| Self(key))
     }
 
     fn qword(&self, name: &[u8]) -> u64 {
@@ -648,6 +711,74 @@ mod tests {
 
     #[repr(C, align(8))]
     struct AlignedBytes<const N: usize>([u8; N]);
+
+    #[test]
+    fn ctr_el0_decodes_minimum_line_sizes_and_coherency_flags() {
+        use super::CacheLineInfo;
+
+        assert_eq!(CacheLineInfo::from_ctr_el0(0), None);
+        for (ctr, dcache_line, icache_line, idc, dic) in [
+            (0x8444_c004, 64, 64, false, false),
+            (0x9444_c004, 64, 64, true, false),
+            (0xa444_c004, 64, 64, false, true),
+            (0xb444_c004, 64, 64, true, true),
+            (0x0003_0004, 32, 64, false, false),
+            (0x0004_0003, 64, 32, false, false),
+            (0x000f_000f, 131_072, 131_072, false, false),
+        ] {
+            assert_eq!(
+                CacheLineInfo::from_ctr_el0(ctr),
+                Some(CacheLineInfo {
+                    dcache_line,
+                    icache_line,
+                    idc,
+                    dic,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn ctr_el0_caches_present_and_missing_registry_values() {
+        use super::{AtomicU64, CTR_UNREAD, cached_ctr_el0};
+
+        for value in [0, 0xb444_c004] {
+            let cache = AtomicU64::new(CTR_UNREAD);
+            assert_eq!(cached_ctr_el0(&cache, || value), value);
+            assert_eq!(cached_ctr_el0(&cache, || panic!("second query")), value);
+        }
+    }
+
+    #[test]
+    fn concurrent_ctr_el0_queries_read_the_registry_once() {
+        extern crate std;
+
+        use super::{AtomicU64, CTR_UNREAD, Ordering, cached_ctr_el0};
+
+        let cache = AtomicU64::new(CTR_UNREAD);
+        let queries = AtomicU64::new(0);
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    let ctr = cached_ctr_el0(&cache, || {
+                        queries.fetch_add(1, Ordering::Relaxed);
+                        0x9444_c004
+                    });
+                    assert_eq!(ctr, 0x9444_c004);
+                });
+            }
+        });
+        assert_eq!(queries.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn ctr_el0_without_a_registry_is_unavailable() {
+        assert_eq!(super::ctr_el0(), 0);
+        assert_eq!(super::cache_line_info(), None);
+    }
 
     #[test]
     fn registry_midr_selects_cpu_tuning_without_changing_rng_support() {

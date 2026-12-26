@@ -4,24 +4,21 @@
 .global BTCpuSimulate
 .seh_proc BTCpuSimulate
 BTCpuSimulate:
-  sub sp, sp, #0x390
-  .seh_stackalloc 0x390
+  sub sp, sp, #0x430
+  .seh_stackalloc 0x430
   stp x29, x30, [sp, #-0x10]!
   .seh_save_fplr_x 16
   .seh_endprologue
   add x0, sp, #0x10
   bl RtlCaptureContext
+.global cross86_wow64_resume
+cross86_wow64_resume:
   add x0, sp, #0x10
   bl cross86_wow64_simulate
   ldp x29, x30, [sp], #0x10
-  add sp, sp, #0x390
+  add sp, sp, #0x430
   ret
 .seh_endproc
-
-.global cross86_wow64_raise_fault
-cross86_wow64_raise_fault:
-  brk #0xc0df
-  ret
 
 .global __CxxFrameHandler3
 __CxxFrameHandler3:

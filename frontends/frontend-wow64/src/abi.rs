@@ -1,4 +1,5 @@
 use core::ffi::c_void;
+use core::mem::MaybeUninit;
 
 pub type Handle = *mut c_void;
 pub type NtStatus = i32;
@@ -248,7 +249,7 @@ pub struct ExceptionPointers {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Default)]
 pub struct ExceptionRecord {
     pub exception_code: u32,
     pub exception_flags: u32,
@@ -259,6 +260,7 @@ pub struct ExceptionRecord {
 }
 
 #[repr(C, align(16))]
+#[derive(Copy, Clone)]
 pub struct NativeContext {
     pub context_flags: u32,
     pub cpsr: u32,
@@ -268,7 +270,13 @@ pub struct NativeContext {
     pub v: [[u8; 16]; 32],
     pub fpcr: u32,
     pub fpsr: u32,
-    pub debug: [u8; 0x78],
+    pub debug: MaybeUninit<[u8; 0x78]>,
+}
+
+#[repr(C)]
+pub struct SimulationFrame {
+    pub native: NativeContext,
+    pub record: MaybeUninit<ExceptionRecord>,
 }
 
 #[repr(C)]
@@ -280,3 +288,4 @@ pub struct UnixCallFrame {
 }
 
 const _: () = assert!(core::mem::size_of::<NativeContext>() == 0x390);
+const _: () = assert!(core::mem::size_of::<SimulationFrame>() == 0x430);

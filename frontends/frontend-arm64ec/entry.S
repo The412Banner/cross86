@@ -473,7 +473,9 @@ cross86_native_target:
 native_func cross86_sync_instruction_visibility
   cbz x1, 3f
   add x1, x0, x1
+  cbnz x2, 6f
   mrs x2, ctr_el0
+6:
   tbnz x2, #28, 4f
 
   ubfx x3, x2, #16, #4

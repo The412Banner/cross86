@@ -7,9 +7,9 @@ use spin::Mutex;
 use windows_aarch64::memory::allocation_affects_committed_pages;
 
 use crate::abi::{
-    ExceptionPointers, Handle, NativeContext, NtStatus, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
-    STATUS_UNSUCCESSFUL, SystemCpuInformation, WOW64_CONTEXT_XSTATE_BIT, WOW64_XSTATE_SIZE,
-    Wow64Context, Wow64ExtendedContext, XState, YmmHigh,
+    ExceptionPointers, Handle, NtStatus, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
+    STATUS_UNSUCCESSFUL, SimulationFrame, SystemCpuInformation, WOW64_CONTEXT_XSTATE_BIT,
+    WOW64_XSTATE_SIZE, Wow64Context, Wow64ExtendedContext, XState, YmmHigh,
 };
 use crate::{exception, ntdll, process, thread};
 
@@ -123,12 +123,11 @@ pub extern "C" fn __wine_get_unix_opcode() -> *mut c_void {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cross86_wow64_simulate(entry_context: *mut NativeContext) {
-    let _entry_context = thread::enter_context(entry_context);
+pub unsafe extern "C" fn cross86_wow64_simulate(entry: &mut SimulationFrame) {
     let Some(state) = thread::current() else {
         return;
     };
-    state.simulate(entry_context);
+    state.simulate(entry);
 }
 
 #[unsafe(no_mangle)]
@@ -254,7 +253,7 @@ pub unsafe extern "C" fn BTCpuResetToConsistentState(pointers: *mut ExceptionPoi
     let Some(pointers) = (unsafe { pointers.as_ref() }) else {
         return STATUS_SUCCESS;
     };
-    let Some(exception_record) = (unsafe { pointers.exception_record.as_mut() }) else {
+    let Some(exception_record) = (unsafe { pointers.exception_record.as_ref() }) else {
         return STATUS_SUCCESS;
     };
     let Some(native_context) = (unsafe { pointers.context_record.as_mut() }) else {

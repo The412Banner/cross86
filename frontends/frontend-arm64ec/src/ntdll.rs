@@ -1315,6 +1315,9 @@ pub fn initialize(module: *mut c_void) -> bool {
     WineSyscallDispatcher.store(dispatcher, Ordering::Release);
     if !dispatcher.is_null() {
         load_wine_unix_lib(module, exports);
+        if !has_wine_unix_lib() {
+            let _ = windows_aarch64::ctr_el0();
+        }
     }
     true
 }
@@ -1917,7 +1920,7 @@ pub(crate) fn flush_instruction_cache(address: usize, size: usize) {
         let args = ptr::addr_of_mut!(args).cast();
         if !wine_unix_call(UNIX_CALL_SYNC_INSTRUCTION_CACHE, args) {
             unsafe {
-                cross86_sync_instruction_visibility(address, size);
+                cross86_sync_instruction_visibility(address, size, windows_aarch64::ctr_el0());
             }
         }
     } else {
@@ -2370,7 +2373,7 @@ unsafe extern "C" {
         new_protection: u32,
         old_protection: *mut u32,
     ) -> i32;
-    fn cross86_sync_instruction_visibility(address: usize, size: usize);
+    fn cross86_sync_instruction_visibility(address: usize, size: usize, ctr_el0: u64);
     fn cross86_wine_unix_call(handle: u64, code: u32, args: *mut c_void) -> i32;
     static __ImageBase: u8;
     fn NtAllocateVirtualMemoryExWine(
