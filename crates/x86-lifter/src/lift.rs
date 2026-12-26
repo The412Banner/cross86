@@ -193,7 +193,7 @@ pub fn lift_pooled_timed(
         let last = instructions
             .last()
             .unwrap_or_else(|| unreachable!("decoded blocks were validated as non-empty"));
-        let body_len = if is_terminator(last) {
+        let body_len = if is_terminator(last, options.software_interrupt_abi) {
             instructions.len() - 1
         } else {
             instructions.len()
@@ -266,6 +266,7 @@ pub fn lift_pooled_timed(
                 inst_index,
                 instructions.len(),
                 &mut expected_ip,
+                options.software_interrupt_abi,
             )?;
             if inst_index == 0 && input.is_entrypoint() {
                 block.set_entry_source(source)?;
@@ -418,6 +419,7 @@ pub fn lift_pooled_timed(
                 instructions.len() - 1,
                 instructions.len(),
                 &mut expected_ip,
+                options.software_interrupt_abi,
             )?;
             if body_len == 0 && input.is_entrypoint() {
                 block.set_entry_source(source)?;
@@ -1164,6 +1166,7 @@ fn lift_inlined_call<'a>(
             callee_index,
             callee_instructions.len(),
             &mut callee_expected_ip,
+            options.software_interrupt_abi,
         )?;
         prepare_instruction(
             &mut block,
@@ -1231,6 +1234,7 @@ fn lift_inlined_call<'a>(
         callee_body_len,
         callee_instructions.len(),
         &mut callee_expected_ip,
+        options.software_interrupt_abi,
     )?;
     if ret_class != crate::InstClass::Return || ret_has_trap {
         return Err(LiftError::UnsupportedInstruction {
@@ -1442,6 +1446,79 @@ mod tests {
             x87_fast_stack_ext80: false,
             hardware_apflg: false,
         }
+    }
+
+    #[test]
+    fn windows_int81_reads_the_raw_counter_at_block_end_and_in_the_body() -> Result<(), LiftError> {
+        use aarch64_ir::{
+            BitRange, ExitReason, ExitTarget, StateSlot, TerminatorKind, TimestampOrder,
+        };
+
+        let options = LiftOptions {
+            software_interrupt_abi: SoftwareInterruptAbi::Windows,
+            ..options()
+        };
+        for (mode, bitness) in [(GuestMode::X86, 32), (GuestMode::X86_64, 64)] {
+            let instructions: Vec<_> =
+                Decoder::with_ip(bitness, &[0xcd, 0x81, 0x90], 0x1000, DecoderOptions::AMD)
+                    .into_iter()
+                    .collect();
+            for count in [1, 2] {
+                let block = DecodedBlock::new(&instructions[..count], BlockEntry::Primary);
+                let mut ir = lift(mode, options, &[block])?;
+                aarch64_ir::optimize(&mut ir, false);
+                assert_eq!(aarch64_ir::verify(&ir), Ok(()));
+                assert_eq!(
+                    ir.block(ir.entry())
+                        .and_then(|b| b.terminator())
+                        .map(|t| t.kind()),
+                    Some(TerminatorKind::Exit {
+                        reason: ExitReason::Direct,
+                        target: ExitTarget::Guest(instructions[count - 1].next_ip()),
+                    })
+                );
+                let mut reads = ir
+                    .instructions()
+                    .filter(|(_, i)| i.opcode() == Opcode::ReadTimestamp);
+                let Some((id, read)) = reads.next() else {
+                    panic!("missing counter read in {}", ir.display());
+                };
+                assert_eq!(
+                    TimestampOrder::decode(read.aux()),
+                    Some(TimestampOrder::RawCounter)
+                );
+                assert!(reads.next().is_none());
+                let written = |gpr| {
+                    let (write, _) = ir.instructions().find(|(_, i)| {
+                        i.opcode() == Opcode::WriteState
+                            && StateSlot::decode(i.aux()) == Some(StateSlot::Gpr(gpr))
+                    })?;
+                    ir.operands(write)?.first().copied()
+                };
+                let timestamp = ir.result_id(id, 0);
+                assert!(timestamp.is_some());
+                assert_eq!(written(1), None);
+                if mode == GuestMode::X86_64 {
+                    assert_eq!(written(0), timestamp);
+                    assert_eq!(written(2), None);
+                } else {
+                    for (gpr, lsb) in [(0, 0), (2, 32)] {
+                        let Some((extract, 0)) =
+                            written(gpr).and_then(|v| ir.defining_instruction(v))
+                        else {
+                            panic!("missing counter half in {}", ir.display());
+                        };
+                        assert_eq!(
+                            ir.instruction(extract)
+                                .map(|i| (i.opcode(), BitRange::decode(i.aux()))),
+                            Some((Opcode::ExtractBits, BitRange::new(lsb, 32)))
+                        );
+                        assert_eq!(ir.operands(extract), Some(timestamp.as_slice()));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

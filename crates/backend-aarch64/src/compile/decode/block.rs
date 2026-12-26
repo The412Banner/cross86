@@ -196,6 +196,7 @@ pub(super) struct BlockDecoder<'source> {
     mode: aarch64_ir::GuestMode,
     bitness: u32,
     features: HostFeatures,
+    pub(super) software_interrupt_abi: x86_lifter::SoftwareInterruptAbi,
     cached_range: Option<GuestRange>,
 }
 
@@ -204,6 +205,7 @@ impl<'source> BlockDecoder<'source> {
         source: &'source dyn CodeSource,
         mode: GuestMode,
         features: HostFeatures,
+        software_interrupt_abi: x86_lifter::SoftwareInterruptAbi,
     ) -> Self {
         let bitness = match mode {
             GuestMode::X86_64 => 64,
@@ -214,12 +216,18 @@ impl<'source> BlockDecoder<'source> {
             mode: crate::compile::guest_mode(mode),
             bitness,
             features,
+            software_interrupt_abi,
             cached_range: None,
         }
     }
 
     pub(super) const fn bitness(&self) -> u32 {
         self.bitness
+    }
+
+    #[inline]
+    fn classify(&self, instruction: &Instruction) -> x86_lifter::DecodeInfo {
+        x86_lifter::classify_decode_with_abi(self.mode, instruction, self.software_interrupt_abi)
     }
 
     fn decode_instruction(
@@ -395,7 +403,7 @@ impl<'source> BlockDecoder<'source> {
                 let candidate = self.decode_instruction(decoder, window);
                 let (instruction, info, spanning) = match candidate {
                     Ok(instruction) => {
-                        let info = x86_lifter::classify_decode(self.mode, &instruction);
+                        let info = self.classify(&instruction);
                         if !info.supported && instructions.len() != state.instruction_start {
                             stop = Some(DecodeStop::ExternalFallthrough);
                             break;
@@ -414,7 +422,7 @@ impl<'source> BlockDecoder<'source> {
                             } => {
                                 let (instruction, bytes) =
                                     self.decode_spanning_instruction(rip, state.range.end)?;
-                                let info = x86_lifter::classify_decode(self.mode, &instruction);
+                                let info = self.classify(&instruction);
                                 (instruction, info, Some(bytes))
                             }
                             error => return Err(error),
@@ -430,8 +438,7 @@ impl<'source> BlockDecoder<'source> {
                     break;
                 }
 
-                let control =
-                    instruction.flow_control() != FlowControl::Next && !info.is_next_ip_branch;
+                let control = info.flow_control != FlowControl::Next && !info.is_next_ip_branch;
                 let semantic = info.ends_block;
                 if state.code_start.is_some() {
                     code.extend_from_slice(match &spanning {
@@ -579,7 +586,7 @@ impl<'source> BlockDecoder<'source> {
             if decoder.position() > end_pos {
                 return None;
             }
-            let info = x86_lifter::classify_decode(self.mode, &instruction);
+            let info = self.classify(&instruction);
             if info.has_static_trap
                 || !info.supported
                 || matches!(
@@ -592,7 +599,7 @@ impl<'source> BlockDecoder<'source> {
             {
                 return None;
             }
-            if instruction.flow_control() == FlowControl::Return {
+            if info.flow_control == FlowControl::Return {
                 if count == 0
                     || instruction.op_count() != 0
                     || x86_lifter::near_return_type(self.mode, instruction.code())
@@ -626,7 +633,7 @@ impl<'source> BlockDecoder<'source> {
                 instructions.extend_from_slice(&decoded[..count]);
                 return Some((start_len..instructions.len(), target, end));
             }
-            if instruction.flow_control() == FlowControl::ConditionalBranch
+            if info.flow_control == FlowControl::ConditionalBranch
                 && cold_branch_target.is_none()
                 && !info.starts_block
                 && matches!(
@@ -650,10 +657,7 @@ impl<'source> BlockDecoder<'source> {
                 count += 1;
                 continue;
             }
-            if instruction.flow_control() != FlowControl::Next
-                || info.starts_block
-                || info.ends_block
-            {
+            if info.flow_control != FlowControl::Next || info.starts_block || info.ends_block {
                 return None;
             }
             decoded[count] = instruction;

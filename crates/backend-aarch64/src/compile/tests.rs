@@ -19,6 +19,7 @@ use runtime::context::{GuestContext, GuestContextLayout};
 use runtime::execution::Backend;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 use runtime::execution::{ExitTag, encode_host_exit};
+use runtime::frontend::GuestMode;
 use runtime::memory::{ExecutableRange, FrontendMemoryError};
 
 use crate::RegisterConstraints;
@@ -3886,6 +3887,157 @@ fn sign_extended_idiv_by_negative_one_keeps_overflow_check() {
     );
 }
 
+fn windows_counter_options() -> TranslationOptions {
+    TranslationOptions {
+        guest_abi: crate::GuestAbiOptions {
+            software_interrupt: crate::SoftwareInterruptAbi::Windows,
+            ..crate::GuestAbiOptions::default()
+        },
+        tsc: crate::TscClock::calibrated(24_000_000, 1_000_000_000),
+        ..TranslationOptions::default()
+    }
+}
+
+#[test]
+fn windows_int81_ignores_tsc_scaling_and_continues_decoding() {
+    let options = windows_counter_options();
+    assert!(!options.tsc.counter_to_guest.is_identity());
+    let unscaled = TranslationOptions {
+        tsc: crate::TscClock::raw(),
+        ..options
+    };
+    for mode in [GuestMode::X86_64, GuestMode::X86] {
+        let request = CompileRequest::new(0x1000).with_guest_mode(mode);
+        let compile =
+            |bytes: &[u8], options| compile_with(bytes, request, HostFeatures::empty(), options);
+        let bytes = &[0xcd, 0x81, 0x89, 0xc3];
+        let output = compile(bytes, options);
+        let words = output.code_words();
+        assert_eq!(output.instruction_count(), 2);
+        assert_eq!(output.guest_end(), 0x1004);
+        assert_eq!(words, compile(bytes, unscaled).code_words());
+        assert_eq!(words.iter().filter(|&&w| w & !31 == 0xd53b_e040).count(), 1);
+        assert!(!words.contains(&enc::isb()));
+        let rdtsc = &[0x0f, 0x31, 0x89, 0xc3];
+        let raw_tsc = compile(rdtsc, unscaled);
+        assert_ne!(raw_tsc.code_words(), compile(rdtsc, options).code_words());
+        if mode == GuestMode::X86 {
+            assert_eq!(words, raw_tsc.code_words());
+        } else {
+            assert!(words.contains(&(0xd53b_e040 | u32::from(JIT_ABI.guest.gprs[0]))));
+        }
+    }
+}
+
+#[test]
+fn windows_int81_can_be_inlined_in_a_leaf_function() {
+    let bytes = &[0xe8, 2, 0, 0, 0, 0xc3, 0x90, 0xcd, 0x81, 0xc3];
+    let output = compile_with(
+        bytes,
+        CompileRequest::new(0x1000).with_budget(BlockBudget {
+            instruction_limit: 16,
+            block_limit: 4,
+        }),
+        HostFeatures::empty(),
+        windows_counter_options(),
+    );
+    assert!(output.pending_links.is_empty());
+    assert!(
+        output
+            .covered_ranges()
+            .iter()
+            .any(|r| r.start == 0x1007 && r.end == 0x100a)
+    );
+    assert!(output.code_words().iter().any(|w| w & !31 == 0xd53b_e040));
+}
+
+#[test]
+fn linux_int81_ends_the_block_with_general_protection() {
+    use aarch64_ir::{ExitReason, ExitTarget, TerminatorKind, TrapKind};
+
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    let code = Code {
+        rip: 0x1000,
+        bytes: &[0xcd, 0x81, 0x90],
+    };
+    for mode in [GuestMode::X86_64, GuestMode::X86] {
+        let request = CompileRequest::new(code.rip).with_guest_mode(mode);
+        let ir = backend
+            .compiler()
+            .lift(request, &code)
+            .unwrap_or_else(|error| panic!("lifting int 0x81 failed: {error}"));
+        assert_eq!(
+            ir.block(ir.entry())
+                .and_then(|b| b.terminator())
+                .map(|t| t.kind()),
+            Some(TerminatorKind::Exit {
+                reason: ExitReason::Trap(TrapKind::GeneralProtection { error_code: 0x40a }),
+                target: ExitTarget::Guest(code.rip),
+            })
+        );
+        let output = backend
+            .compiler()
+            .compile(request, &code)
+            .unwrap_or_else(|error| panic!("compiling int 0x81 failed: {error}"));
+        assert_eq!(output.instruction_count(), 1);
+        assert!(output.code_words().iter().all(|w| w & !31 != 0xd53b_e040));
+    }
+}
+
+#[test]
+fn oryon_uses_rndr_for_rdrand_and_the_software_helper_for_rdseed() {
+    let rng = HostFeatures::NATIVE_RNG;
+    let oryon = rng | HostFeatures::AVOID_RNDRRS;
+    let rndr = enc::mrs(0, 0xd920);
+    let rndrrs = enc::mrs(0, 0xd921);
+    let cset_ne = enc::csinc(0, 0, 31, 31, 0);
+    let helper = enc::ldr_uoff(
+        1,
+        2,
+        2,
+        (runtime::helpers::HelperTableLayout::RDRAND / 8) as u32,
+    );
+    let result = enc::ldr_uoff(
+        1,
+        0,
+        JIT_ABI.context.into(),
+        (GuestContextLayout::RNG_STATE / 8) as u32,
+    );
+    for (modrm, features, expected) in [
+        (0xf0, oryon, Some(rndr)),
+        (0xf8, oryon, None),
+        (0xf8, rng, Some(rndrrs)),
+        (0xf0, HostFeatures::empty(), None),
+    ] {
+        let output = compile_with(
+            &[0x48, 0x0f, 0xc7, modrm],
+            CompileRequest::new(0x1000).with_single_instruction(),
+            features,
+            TranslationOptions::default(),
+        );
+        let words = output.code_words();
+        let reads: Vec<_> = words
+            .iter()
+            .map(|w| w & !31)
+            .filter(|&w| w == rndr || w == rndrrs)
+            .collect();
+        assert_eq!(reads, expected.as_slice());
+        assert_eq!(words.contains(&helper), expected.is_none());
+        assert_eq!(words.iter().any(|w| w & !31 == result), expected.is_none());
+        if let Some(mrs) = expected {
+            assert!(
+                words
+                    .windows(2)
+                    .any(|pair| pair[0] & !31 == mrs && pair[1] & !31 == cset_ne)
+            );
+        }
+    }
+}
+
 #[test]
 fn rdtsc_recombination_reuses_the_full_timestamp() {
     let ir = lift(&[
@@ -6229,6 +6381,99 @@ fn production_entry_executes_runtime_abi() {
         &[0x48, 0xc7, 0xc0, 42, 0, 0, 0], // mov rax, 42
         CompileRequest::new(0x1000).with_single_instruction(),
     );
+    let mut context = GuestContext::default();
+    execute_single_instruction(&output, &mut context);
+    assert_eq!(context.gpr[0], 42);
+    assert_eq!(context.runtime.exit.exit_tag(), Some(ExitTag::Fallthrough));
+    assert_eq!(context.runtime.exit.rip, 0x1007);
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn int81_single_step_matches_cntvct_and_preserves_flags() {
+    use runtime::context::{Gpr, RFLAGS_TF};
+    use runtime::fault::{SynchronousFault, TrapVector};
+
+    for mode in [GuestMode::X86_64, GuestMode::X86] {
+        let request = CompileRequest::new(0x1000)
+            .with_guest_mode(mode)
+            .with_single_instruction();
+        let bytes = &[0xcd, 0x81, 0x31, 0xc0];
+        let output = compile_with(
+            bytes,
+            request,
+            HostFeatures::empty(),
+            windows_counter_options(),
+        );
+        let mut context = GuestContext::default();
+        context.gpr[Gpr::Rax.index()] = u64::MAX;
+        context.gpr[Gpr::Rdx.index()] = u64::MAX;
+        context.gpr[Gpr::Rcx.index()] = 0x1234;
+        let flags = RFLAGS_TF | 0x8d7;
+        context.set_rflags(flags);
+        let before = super::read_host_counter();
+        execute_single_instruction(&output, &mut context);
+        let after = super::read_host_counter();
+        assert_eq!(context.runtime.exit.exit_tag(), Some(ExitTag::Fallthrough));
+        assert_eq!(context.runtime.exit.rip, 0x1002);
+        assert_eq!(context.reconstruct_rflags(), flags);
+        assert_eq!(context.gpr[Gpr::Rcx.index()], 0x1234);
+        let rax = context.gpr[Gpr::Rax.index()];
+        let rdx = context.gpr[Gpr::Rdx.index()];
+        let counter = match mode {
+            GuestMode::X86_64 => {
+                assert_eq!(rdx, u64::MAX);
+                rax
+            }
+            GuestMode::X86 => {
+                assert_eq!(rax >> 32, 0);
+                assert_eq!(rdx >> 32, 0);
+                rax | (rdx << 32)
+            }
+        };
+        assert!(
+            (before..=after).contains(&counter),
+            "{mode:?} {before} {counter} {after}"
+        );
+
+        let output = compile_request(bytes, request);
+        let mut context = GuestContext::default();
+        execute_single_instruction(&output, &mut context);
+        assert_eq!(context.runtime.exit.exit_tag(), Some(ExitTag::Trap));
+        assert_eq!(context.runtime.exit.rip, 0x1000);
+        assert_eq!(
+            context.runtime.fault,
+            SynchronousFault::exception_with_code(TrapVector::Gp, 0x40a)
+        );
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn rdseed_software_fallback_returns_the_helper_result_with_carry_set() {
+    let output = compile_with(
+        &[0x48, 0x0f, 0xc7, 0xf8],
+        CompileRequest::new(0x1000).with_single_instruction(),
+        HostFeatures::NATIVE_RNG | HostFeatures::AVOID_RNDRRS,
+        TranslationOptions::default(),
+    );
+    let helpers = runtime::helpers::HelperTable::default();
+    let mut context = GuestContext::default();
+    context.runtime.helper_table_ptr = core::ptr::from_ref(&helpers) as u64;
+    context.runtime.rng_state = 42;
+    context.set_rflags(0x8d6);
+    execute_single_instruction(&output, &mut context);
+    assert_eq!(context.runtime.exit.exit_tag(), Some(ExitTag::Fallthrough));
+    assert_ne!(context.runtime.rng_state, 42);
+    assert_eq!(context.gpr[0], context.runtime.rng_state);
+    assert_eq!(context.arithmetic_flags, 1);
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn execute_single_instruction(
+    output: &super::output::Aarch64CompileOutput,
+    context: &mut GuestContext,
+) {
     let bytes = core::mem::size_of_val(output.code_words());
     let stubs = super::RuntimeStubs::new(HostFeatures::empty());
     let stub_bytes = core::mem::size_of_val(stubs.words());
@@ -6280,16 +6525,16 @@ fn production_entry_executes_runtime_abi() {
             memory,
         )
     };
-    let mut context = GuestContext::default();
     let stub_base = stub_memory as u64;
     context.runtime.jit_dispatch_entry = stubs.dispatch_entry(stub_base);
     context.runtime.jit_native_exit_entry = stubs.native_exit_entry(stub_base);
+    context.backend.helper_call_entry = stubs.helper_call_entry(stub_base);
     context.backend.native_leaf_return_entry = stubs.native_leaf_return_entry(stub_base);
     context.backend.native_jump_entry = stubs.native_jump_entry(stub_base);
     context.runtime.jit_return_entry = stubs.return_entry(stub_base);
     let result = unsafe {
         // SAFETY: the generated block receives a valid mutable guest context.
-        entry(&mut context)
+        entry(context)
     };
 
     assert_eq!(
@@ -6298,9 +6543,6 @@ fn production_entry_executes_runtime_abi() {
         "generated code: {:08x?}",
         output.code_words()
     );
-    assert_eq!(context.gpr[0], 42);
-    assert_eq!(context.runtime.exit.exit_tag(), Some(ExitTag::Fallthrough));
-    assert_eq!(context.runtime.exit.rip, 0x1007);
     let unmap = unsafe {
         // SAFETY: `memory` and `bytes` describe the mapping created above.
         libc::munmap(memory, bytes)

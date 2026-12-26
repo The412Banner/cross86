@@ -349,13 +349,34 @@ pub fn has_el1_host_features() -> bool {
 /// Reads the AArch64 ISA capabilities published by the host EL1 ABI, Windows, or Wine.
 #[must_use]
 pub fn host_features() -> HostFeatures {
+    host_features_with_wine_tuning(false)
+}
+
+#[must_use]
+pub fn host_features_with_wine_tuning(probe_cpuinfo: bool) -> HostFeatures {
     if let Some(info) = query_el1_host_features() {
         return decode_el1_host_features(&info);
     }
     let Some(registers) = HostRegisters::read() else {
         return HostFeatures::empty();
     };
-    let mut features = HostFeatures::empty();
+    let features = decode_host_registers(&registers);
+    if probe_cpuinfo {
+        features.with_cpu_tuning(wine_cpu_tuning)
+    } else {
+        features
+    }
+}
+
+fn wine_cpu_tuning() -> Option<HostFeatures> {
+    let path: alloc::vec::Vec<u16> = r"\??\unix\proc\cpuinfo".encode_utf16().collect();
+    let bytes = config::read_file(&path, 1024 * 1024).ok()??;
+    HostFeatures::cpu_tuning(core::str::from_utf8(&bytes).ok()?)
+}
+
+fn decode_host_registers(registers: &HostRegisters) -> HostFeatures {
+    let midr = registers.midr as u32;
+    let mut features = HostFeatures::for_cpu(midr >> 24, (midr >> 4) & 0xfff);
 
     if field(registers.isar0, 1) >= 1 {
         features |= HostFeatures::AES;
@@ -426,7 +447,9 @@ pub fn host_features() -> HostFeatures {
     features
 }
 
+#[derive(Default)]
 struct HostRegisters {
+    midr: u64,
     isar0: u64,
     pfr0: u64,
     isar1: u64,
@@ -440,6 +463,7 @@ impl HostRegisters {
     fn read() -> Option<Self> {
         let key = RegistryKey::open(PROCESSOR_KEY)?;
         Some(Self {
+            midr: key.qword(b"CP 4000"),
             isar0: key.qword(b"CP 4030"),
             pfr0: key.qword(b"CP 4020"),
             isar1: key.qword(b"CP 4031"),
@@ -623,6 +647,29 @@ mod tests {
 
     #[repr(C, align(8))]
     struct AlignedBytes<const N: usize>([u8; N]);
+
+    #[test]
+    fn registry_midr_selects_cpu_tuning_without_changing_rng_support() {
+        use super::{HostFeatures, HostRegisters, decode_host_registers};
+
+        for (midr, tuning) in [
+            (0, HostFeatures::empty()),
+            (0x511f_0012, HostFeatures::AVOID_RNDRRS),
+            (0x510f_0020, HostFeatures::AVOID_RNDRRS),
+            (0x410f_d821, HostFeatures::AVOID_LDAPUR),
+            (0x610f_0010, HostFeatures::empty()),
+        ] {
+            let registers = HostRegisters {
+                midr,
+                isar0: 1 << 60,
+                ..HostRegisters::default()
+            };
+            assert_eq!(
+                decode_host_registers(&registers),
+                HostFeatures::NATIVE_RNG | tuning
+            );
+        }
+    }
 
     #[test]
     fn peb_processor_count_reads_non_zero_values_and_ignores_missing_or_zero() {

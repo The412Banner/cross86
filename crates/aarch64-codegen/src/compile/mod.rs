@@ -686,6 +686,7 @@ impl Aarch64Features {
     pub const JSCVT: Self = Self(1 << 17);
     pub const APPLE_APFLG: Self = Self(1 << 18);
     pub const APPLE_AFPCR: Self = Self(1 << 19);
+    pub const AVOID_RNDRRS: Self = Self(1 << 20);
 
     #[must_use]
     pub const fn union(self, other: Self) -> Self {

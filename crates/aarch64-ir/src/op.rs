@@ -1929,6 +1929,7 @@ impl AuxValue for RandomKind {
 pub enum TimestampOrder {
     Relaxed,
     PriorLoads,
+    RawCounter,
 }
 
 impl TimestampOrder {
@@ -1937,6 +1938,7 @@ impl TimestampOrder {
         match encoded {
             0 => Some(Self::Relaxed),
             1 => Some(Self::PriorLoads),
+            2 => Some(Self::RawCounter),
             _ => None,
         }
     }
@@ -3440,6 +3442,19 @@ impl Opcode {
 mod tests {
     use super::*;
     use crate::{BuildError, GuestMode, GuestSource, SuperBlockBuilder};
+
+    #[test]
+    fn timestamp_order_round_trips() {
+        for (encoded, order) in [
+            (0, TimestampOrder::Relaxed),
+            (1, TimestampOrder::PriorLoads),
+            (2, TimestampOrder::RawCounter),
+        ] {
+            assert_eq!(order.encode(), encoded);
+            assert_eq!(TimestampOrder::decode(encoded), Some(order));
+        }
+        assert_eq!(TimestampOrder::decode(3), None);
+    }
 
     #[test]
     fn shift_payload_round_trips() {

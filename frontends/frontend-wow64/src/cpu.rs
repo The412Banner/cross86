@@ -135,25 +135,15 @@ impl ProcessorInfo {
 }
 
 pub fn host_features() -> HostFeatures {
-    let native = windows_aarch64::host_features();
+    let native = windows_aarch64::host_features_with_wine_tuning(
+        crate::ntdll::unix_call_dispatcher().is_some(),
+    );
     let mut features =
         native | HostFeatures::AVX | HostFeatures::BMI1 | HostFeatures::BMI2 | HostFeatures::FMA3;
     if native.contains(HostFeatures::NATIVE_RNG) {
         features |= HostFeatures::RDRAND | HostFeatures::RDSEED;
     }
-    if crate::ntdll::unix_call_dispatcher().is_some()
-        && features.contains(HostFeatures::RCPC2)
-        && !windows_aarch64::has_el1_host_features()
-    {
-        features |= wine_cpu_tuning().unwrap_or(HostFeatures::AVOID_LDAPUR);
-    }
     features
-}
-
-fn wine_cpu_tuning() -> Option<HostFeatures> {
-    let path: alloc::vec::Vec<u16> = r"\??\unix\proc\cpuinfo".encode_utf16().collect();
-    let bytes = windows_aarch64::config::read_file(&path, 1024 * 1024).ok()??;
-    HostFeatures::cpu_tuning(core::str::from_utf8(&bytes).ok()?)
 }
 
 const fn has(register: u32, bit: u32) -> bool {

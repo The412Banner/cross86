@@ -89,6 +89,7 @@ define_host_features! {
     CACHE_MAINTENANCE = 1 << 17;
     NATIVE_RNG        = 1 << 18;
     AVOID_LDAPUR      = 1 << 36;
+    AVOID_RNDRRS      = 1 << 43;
     USCAT             = 1 << 37;
 
     // --- SVE features ---
@@ -137,8 +138,22 @@ impl HostFeatures {
             )
         {
             Self::AVOID_LDAPUR
+        } else if implementer == 0x51 && matches!(part, 0x001 | 0x002) {
+            Self::AVOID_RNDRRS
         } else {
             Self::empty()
+        }
+    }
+
+    #[must_use]
+    pub fn with_cpu_tuning(self, read: impl FnOnce() -> Option<Self>) -> Self {
+        if !self.intersects(Self::RCPC2 | Self::NATIVE_RNG) {
+            return self;
+        }
+        match read() {
+            Some(tuning) => self | tuning,
+            None if self.contains(Self::RCPC2) => self | Self::AVOID_LDAPUR,
+            None => self,
         }
     }
 
@@ -185,9 +200,63 @@ mod tests {
     use super::HostFeatures;
 
     #[test]
+    fn only_affected_oryon_parts_avoid_rndrrs() {
+        for part in [0x001, 0x002] {
+            assert_eq!(
+                HostFeatures::for_cpu(0x51, part),
+                HostFeatures::AVOID_RNDRRS
+            );
+            assert_eq!(HostFeatures::for_cpu(0x41, part), HostFeatures::empty());
+        }
+        assert_eq!(HostFeatures::for_cpu(0x51, 0x003), HostFeatures::empty());
+        assert_eq!(HostFeatures::for_cpu(0x51, 0xd82), HostFeatures::empty());
+        assert_eq!(
+            HostFeatures::for_cpu(0x41, 0xd82),
+            HostFeatures::AVOID_LDAPUR
+        );
+    }
+
+    #[test]
+    fn cpu_tuning_probes_rng_without_rcpc2_and_limits_unknown_cpu_defaults() {
+        let rng = HostFeatures::NATIVE_RNG;
+        let rcpc2 = HostFeatures::RCPC2;
+        assert_eq!(
+            rng.with_cpu_tuning(|| Some(HostFeatures::AVOID_RNDRRS)),
+            rng | HostFeatures::AVOID_RNDRRS
+        );
+        assert_eq!(rng.with_cpu_tuning(|| None), rng);
+        for features in [rcpc2, rcpc2 | rng] {
+            assert_eq!(
+                features.with_cpu_tuning(|| None),
+                features | HostFeatures::AVOID_LDAPUR
+            );
+            assert_eq!(
+                features.with_cpu_tuning(|| Some(HostFeatures::empty())),
+                features
+            );
+        }
+        assert_eq!(
+            HostFeatures::LSE.with_cpu_tuning(|| panic!("unexpected CPU probe")),
+            HostFeatures::LSE
+        );
+    }
+
+    #[test]
     fn cpu_tuning_checks_all_clusters_and_distinguishes_missing_data() {
         let little = "processor : 0\nCPU implementer : 0x41\nCPU part : 0xd80\n";
         let big = "processor : 7\nCPU implementer : 0x41\nCPU part : 0xd82\n";
+        for part in ["0x001", "0x002"] {
+            let oryon =
+                alloc::format!("processor : 1\nCPU implementer : 0x51\nCPU part : {part}\n");
+            assert_eq!(
+                HostFeatures::cpu_tuning(&oryon),
+                Some(HostFeatures::AVOID_RNDRRS)
+            );
+            assert_eq!(
+                HostFeatures::cpu_tuning(&alloc::format!("{little}\n{oryon}\n{big}")),
+                Some(HostFeatures::AVOID_LDAPUR | HostFeatures::AVOID_RNDRRS)
+            );
+        }
         assert_eq!(
             HostFeatures::cpu_tuning(little),
             Some(HostFeatures::empty())

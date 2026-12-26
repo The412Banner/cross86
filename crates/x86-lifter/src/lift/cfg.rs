@@ -3,7 +3,6 @@ use alloc::vec::Vec;
 use aarch64_ir::{ExitReason, GuestMode, SyscallAbi};
 use iced_x86::{FlowControl, Mnemonic};
 
-use crate::support::instruction_class;
 use crate::{InstClass, LiftError, SegmentStackSem};
 
 use super::SoftwareInterruptAbi;
@@ -165,7 +164,7 @@ fn flow(block: DecodedBlock<'_>, block_index: usize, cfg: &Cfg<'_>) -> Result<Fl
             transfer: Transfer::None,
         });
     }
-    Ok(match instruction_class(last.code()) {
+    Ok(match cfg.software_interrupt_abi.instruction_class(last) {
         InstClass::PopFlags => Flow::Jump {
             target: Target::Exit {
                 reason: ExitReason::StateChange,
@@ -475,6 +474,29 @@ mod tests {
                     },
                 } if abi == expected_abi && transfer_abi == expected_abi
             ));
+        }
+    }
+
+    #[test]
+    fn int81_traps_on_linux_and_other_vectors_still_trap_on_windows() {
+        for mode in [GuestMode::X86, GuestMode::X86_64] {
+            for (abi, vector) in [
+                (SoftwareInterruptAbi::Linux, 0x81),
+                (SoftwareInterruptAbi::Windows, 0x80),
+                (SoftwareInterruptAbi::Windows, 0x82),
+            ] {
+                let flow = decode_flow(mode, abi, &[0xcd, vector]);
+                assert!(matches!(
+                    flow,
+                    Flow::Jump {
+                        target: Target::Exit {
+                            reason: ExitReason::Trap(TrapKind::GeneralProtection { error_code }),
+                            value: ExitValue::Guest(0x1000),
+                        },
+                        transfer: Transfer::None,
+                    } if error_code == (u16::from(vector) << 3) | 2
+                ));
+            }
         }
     }
 

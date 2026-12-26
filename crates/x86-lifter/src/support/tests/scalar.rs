@@ -1,6 +1,6 @@
 use super::*;
 use crate::support::is_terminator;
-use crate::{AdxSem, BitTestSem, DescriptorTableSem, TimestampSem};
+use crate::{AdxSem, BitTestSem, DescriptorTableSem};
 
 #[test]
 fn classifies_scalar_and_control_families_exactly() {
@@ -45,11 +45,11 @@ fn classifies_scalar_and_control_families_exactly() {
     assert_eq!(instruction_class(Code::Endbr64), InstClass::Nop);
     assert_eq!(
         instruction_class(Code::Rdtsc),
-        InstClass::ReadTimestamp(TimestampSem::Counter)
+        InstClass::ReadTimestamp(aarch64_ir::TimestampOrder::Relaxed)
     );
     assert_eq!(
         instruction_class(Code::Rdtscp),
-        InstClass::ReadTimestamp(TimestampSem::CounterAux)
+        InstClass::ReadTimestamp(aarch64_ir::TimestampOrder::PriorLoads)
     );
     assert_eq!(instruction_class(Code::Umonitor_r16), InstClass::Umonitor);
     assert_eq!(instruction_class(Code::Umonitor_r64), InstClass::Umonitor);
@@ -296,12 +296,12 @@ fn classifies_scalar_and_control_families_exactly() {
         let mut inst = Instruction::default();
         inst.set_code(code);
         assert!(ends_block(&inst));
-        assert!(!is_terminator(&inst));
+        assert!(!is_terminator(&inst, crate::SoftwareInterruptAbi::Linux));
     }
     let mut ldmxcsr = Instruction::default();
     ldmxcsr.set_code(Code::Ldmxcsr_m32);
     assert!(ends_block(&ldmxcsr));
-    assert!(!is_terminator(&ldmxcsr));
+    assert!(!is_terminator(&ldmxcsr, crate::SoftwareInterruptAbi::Linux));
     for (code, semantic) in [
         (Code::Aaa, LegacyAdjustSem::Aaa),
         (Code::Aad_imm8, LegacyAdjustSem::Aad),

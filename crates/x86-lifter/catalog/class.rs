@@ -187,7 +187,6 @@ semantic_enums! {
     X87IntegerStoreSem { Store, StorePop, TruncatePop }
     X87StackSem { Exchange, Free, FreePop, Increment, Decrement }
     X87UnarySem { Negate, Absolute }
-    TimestampSem { Counter, CounterAux }
     DescriptorTableSem { Gdt32, Idt32, Gdt64, Idt64 }
     VectorTestSem { AllBits, Sign32, Sign64 }
 }
@@ -436,7 +435,7 @@ instruction_classes! {
         LowestBit(LowestBitSem),
         LegacyAdjust(LegacyAdjustSem),
         VectorTest(VectorTestSem),
-        ReadTimestamp(TimestampSem),
+        ReadTimestamp(aarch64_ir::TimestampOrder),
         ReadSegmentBase(aarch64_ir::StateSlot),
         WriteSegmentBase(aarch64_ir::StateSlot),
         Fence(aarch64_ir::FenceKind),
@@ -685,6 +684,15 @@ impl ClassOperand for aarch64_ir::XsaveFormat {
         write_line(
             output,
             format_args!("    InstClass::{class}(aarch64_ir::XsaveFormat::{self:?}),"),
+        );
+    }
+}
+
+impl ClassOperand for aarch64_ir::TimestampOrder {
+    fn write_class(self, class: &str, output: &mut String) {
+        write_line(
+            output,
+            format_args!("    InstClass::{class}(aarch64_ir::TimestampOrder::{self:?}),"),
         );
     }
 }

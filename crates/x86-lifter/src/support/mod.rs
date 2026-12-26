@@ -1,14 +1,44 @@
 //! Dense opcode support queries generated from the instruction catalog.
 
-use iced_x86::{Code, Instruction, OpKind};
+use iced_x86::{Code, FlowControl, Instruction, OpKind};
 
 use aarch64_ir::GuestMode;
 
-use crate::{BinarySem, BitTestSem, CODE_CLASSES, InstClass};
+use crate::{BinarySem, BitTestSem, CODE_CLASSES, InstClass, SoftwareInterruptAbi};
+
+impl SoftwareInterruptAbi {
+    #[inline]
+    fn reads_raw_counter(self, inst: &Instruction) -> bool {
+        inst.code() == Code::Int_imm8
+            && self == Self::Windows
+            && inst.immediate8() == 0x81
+            && !inst.has_lock_prefix()
+    }
+
+    #[inline]
+    pub(crate) fn instruction_class(self, inst: &Instruction) -> InstClass {
+        if self.reads_raw_counter(inst) {
+            InstClass::ReadTimestamp(aarch64_ir::TimestampOrder::RawCounter)
+        } else {
+            instruction_class(inst.code())
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn flow_control(self, inst: &Instruction) -> FlowControl {
+        if self.reads_raw_counter(inst) {
+            FlowControl::Next
+        } else {
+            inst.flow_control()
+        }
+    }
+}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct DecodeInfo {
     pub supported: bool,
+    pub flow_control: FlowControl,
     pub starts_block: bool,
     pub is_next_ip_branch: bool,
     pub ends_block: bool,
@@ -18,8 +48,18 @@ pub struct DecodeInfo {
 #[must_use]
 #[inline]
 pub fn classify_decode(mode: GuestMode, inst: &Instruction) -> DecodeInfo {
+    classify_decode_with_abi(mode, inst, SoftwareInterruptAbi::Linux)
+}
+
+#[must_use]
+#[inline]
+pub fn classify_decode_with_abi(
+    mode: GuestMode,
+    inst: &Instruction,
+    abi: SoftwareInterruptAbi,
+) -> DecodeInfo {
     let code = inst.code();
-    let class = instruction_class(code);
+    let class = abi.instruction_class(inst);
     let has_lock = inst.has_lock_prefix();
     let valid_lock = !has_lock || supports_lock_with_class(inst, class);
     let has_static_trap = (code == Code::Aam_imm8 && inst.immediate8() == 0)
@@ -48,6 +88,7 @@ pub fn classify_decode(mode: GuestMode, inst: &Instruction) -> DecodeInfo {
             ));
     DecodeInfo {
         supported,
+        flow_control: abi.flow_control(inst),
         starts_block,
         is_next_ip_branch,
         ends_block,
@@ -294,8 +335,8 @@ pub fn is_next_ip_branch(inst: &Instruction) -> bool {
 }
 
 #[must_use]
-pub(crate) fn is_terminator(inst: &Instruction) -> bool {
-    let class = instruction_class(inst.code());
+pub(crate) fn is_terminator(inst: &Instruction, abi: SoftwareInterruptAbi) -> bool {
+    let class = abi.instruction_class(inst);
     static_trap_with_class(inst, class).is_some() || class.is_control()
 }
 
