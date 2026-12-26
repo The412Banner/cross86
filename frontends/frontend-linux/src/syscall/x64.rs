@@ -188,7 +188,7 @@ impl LinuxSyscallDispatcher {
         let Some(syscall) = X64Sysno::from_nr(args.number) else {
             return false;
         };
-        if thread.seccomp_ref().filters_installed() {
+        if thread.seccomp_ref().needs_dispatch() {
             return false;
         }
 
@@ -208,11 +208,7 @@ impl LinuxSyscallDispatcher {
         guest: &mut GuestContext,
     ) -> LinuxSyscallOutcome {
         let args = X64SyscallArgs::capture(guest);
-        let Some(syscall) = X64Sysno::from_nr(args.number) else {
-            write_guest_result(guest, Err::<u64, _>(ERRNO_ENOSYS));
-            return LinuxSyscallOutcome::Continue;
-        };
-        if thread.seccomp_ref().filters_installed() {
+        if thread.seccomp_ref().needs_dispatch() {
             let seccomp_data = SeccompData {
                 nr: args.number as u32,
                 arch: crate::seccomp::AUDIT_ARCH_X86_64,
@@ -226,6 +222,10 @@ impl LinuxSyscallDispatcher {
             }
         }
 
+        let Some(syscall) = X64Sysno::from_nr(args.number) else {
+            write_guest_result(guest, Err::<u64, _>(ERRNO_ENOSYS));
+            return LinuxSyscallOutcome::Continue;
+        };
         match syscall {
             X64Sysno::kill => {
                 return self.dispatch_kill(thread, guest, args.rcx, args.rdi_i32(), args.rsi_i32());

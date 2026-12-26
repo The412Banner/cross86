@@ -2056,6 +2056,13 @@ impl LinuxSyscallDispatcher {
         }
     }
 
+    fn set_host_no_new_privs(thread: &LinuxThread) -> Result<i32, i32> {
+        #[cfg(target_os = "linux")]
+        hostcalls::prctl(seccomp::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)?;
+        thread.seccomp_ref().set_no_new_privs();
+        Ok(0)
+    }
+
     fn dispatch_seccomp_filter(
         &self,
         thread: &mut LinuxThread,
@@ -2063,7 +2070,15 @@ impl LinuxSyscallDispatcher {
         next_rip: u64,
         data: SeccompData,
     ) -> Option<LinuxSyscallOutcome> {
-        match thread.seccomp_ref().evaluate(data) {
+        let seccomp = thread.seccomp_ref();
+        if seccomp.take_pending_host_no_new_privs()
+            && let Err(errno) = Self::set_host_no_new_privs(thread)
+        {
+            seccomp.restore_pending_host_no_new_privs();
+            write_guest_result(guest, Err::<u64, _>(errno));
+            return Some(LinuxSyscallOutcome::Continue);
+        }
+        match seccomp.evaluate(data) {
             SeccompDecision::Allow => None,
             SeccompDecision::Errno(errno) => {
                 write_guest_result(guest, Err::<u64, _>(errno));
@@ -2693,15 +2708,13 @@ impl LinuxSyscallDispatcher {
                 if arg2 != 1 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
                     return Err(ERRNO_EINVAL);
                 }
-                hostcalls::prctl(seccomp::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)?;
-                thread.seccomp().set_no_new_privs();
-                Ok(0)
+                Self::set_host_no_new_privs(thread)
             }
             seccomp::PR_GET_NO_NEW_PRIVS => {
                 if arg2 != 0 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
                     return Err(ERRNO_EINVAL);
                 }
-                Ok(i32::from(thread.seccomp().no_new_privs()))
+                Ok(i32::from(thread.seccomp_ref().no_new_privs()))
             }
             seccomp::PR_GET_SECCOMP => {
                 if arg2 != 0 || arg3 != 0 || arg4 != 0 || arg5 != 0 {

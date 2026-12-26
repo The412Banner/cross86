@@ -3,6 +3,40 @@ use crate::support::is_terminator;
 use crate::{AdxSem, BitTestSem, DescriptorTableSem};
 
 #[test]
+fn serialize_is_confined_to_group_7_e8() {
+    use iced_x86::{Decoder, DecoderOptions};
+
+    for (mode, bits) in [(GuestMode::X86, 32), (GuestMode::X86_64, 64)] {
+        let decode =
+            |bytes: &[u8]| Decoder::with_ip(bits, bytes, 0x1000, DecoderOptions::AMD).decode();
+        for modrm in 0xe8..=0xef {
+            let inst = decode(&[0x0f, 0x01, modrm]);
+            match modrm {
+                0xe8 => {
+                    assert!(supports_in_mode(mode, &inst));
+                    assert_eq!(
+                        instruction_class(inst.code()),
+                        InstClass::Fence(aarch64_ir::FenceKind::Serialize)
+                    );
+                }
+                0xee | 0xef => assert_eq!(
+                    instruction_class(inst.code()),
+                    InstClass::Trap(aarch64_ir::TrapKind::InvalidOpcode)
+                ),
+                _ => assert!(!supports_in_mode(mode, &inst), "{bits} {modrm:02x}"),
+            }
+        }
+        for prefix in [0xf2, 0xf3] {
+            let inst = decode(&[prefix, 0x0f, 0x01, 0xe8]);
+            assert!(!matches!(
+                instruction_class(inst.code()),
+                InstClass::Fence(_)
+            ));
+        }
+    }
+}
+
+#[test]
 fn classifies_scalar_and_control_families_exactly() {
     assert_eq!(
         instruction_class(Code::Add_rm64_r64),

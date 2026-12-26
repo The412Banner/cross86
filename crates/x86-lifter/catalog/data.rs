@@ -48,6 +48,9 @@ pub(super) fn classify(
         Code::Umonitor_r16 | Code::Umonitor_r32 | Code::Umonitor_r64 => return Some(Umonitor),
         Code::Umwait_r32 | Code::Umwait_r64 => return Some(Umwait),
         Code::Tpause_r32 | Code::Tpause_r64 => return Some(Tpause),
+        Code::Serialize if operands.count() == 0 => {
+            return Some(Fence(aarch64_ir::FenceKind::Serialize));
+        }
         _ => {}
     }
 

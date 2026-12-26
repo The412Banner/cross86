@@ -1127,7 +1127,7 @@ fn cache_artifact_relocates_guest_address_before_image() {
 
 #[test]
 fn cache_artifact_relocates_code_and_metadata_together() {
-    let output = compile_cacheable(&[0x0f, 0x0b]);
+    let output = compile_cacheable(&[0x0f, 0x01, 0xe8, 0x0f, 0x0b]);
     let image_id = CodeImageId::new([0xa5; CodeImageId::LEN]);
     let original_image = CodeImage::new(image_id, 0x1000, 0x2000)
         .unwrap_or_else(|| unreachable!("test image is valid"));
@@ -1141,6 +1141,12 @@ fn cache_artifact_relocates_code_and_metadata_together() {
             .unwrap_or_else(|error| panic!("artifact decode failed: {error}"));
 
     assert_eq!(decoded.guest_start, output.guest_start + 0x8000);
+    assert!(
+        decoded
+            .code_words()
+            .windows(2)
+            .any(|w| w == [enc::dsb(0xb), enc::isb()])
+    );
     for relocation in output.guest_address_relocations() {
         let start = relocation.word_offset as usize;
         let slot = &decoded.code_words()[start..start + 4];
@@ -9736,6 +9742,87 @@ fn apple_silicon_fpcr_nep_eliminates_ins_and_preserves_upper_lanes() {
         with_afp.code_words().len(),
         without_afp.code_words().len()
     );
+}
+
+#[test]
+fn serialize_emits_dsb_ish_then_isb_in_both_tso_modes() {
+    for mode in [GuestMode::X86, GuestMode::X86_64] {
+        let request = CompileRequest::new(0x1000).with_guest_mode(mode);
+        for (features, lfence) in [
+            (HostFeatures::REQUIRED, enc::dmb(0x9)),
+            (
+                HostFeatures::REQUIRED | HostFeatures::HARDWARE_TSO,
+                enc::isb(),
+            ),
+        ] {
+            let output = compile_with(
+                &[0x0f, 0xae, 0xe8, 0x0f, 0x01, 0xe8, 0x89, 0xc3],
+                request,
+                features,
+                TranslationOptions::default()
+                    .with_hardware_tso_enabled(features.contains(HostFeatures::HARDWARE_TSO)),
+            );
+            assert_eq!(output.instruction_count(), 3);
+            assert_eq!(output.guest_end(), 0x1008);
+            assert!(
+                output
+                    .code_words()
+                    .windows(3)
+                    .any(|w| w == [lfence, enc::dsb(0xb), enc::isb()])
+            );
+        }
+    }
+}
+
+#[test]
+fn reserved_group_7_encodings_raise_invalid_opcode() {
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    for mode in [GuestMode::X86, GuestMode::X86_64] {
+        let request = CompileRequest::new(0x1000).with_guest_mode(mode);
+        for modrm in 0xe9..=0xed {
+            let code = Code {
+                rip: 0x1000,
+                bytes: &[0x0f, 0x01, modrm],
+            };
+            assert!(
+                matches!(
+                    backend.compiler().compile(request, &code),
+                    Err(crate::BackendError::InvalidOpcode { rip: 0x1000 })
+                ),
+                "{mode:?} {modrm:02x}"
+            );
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux", target_os = "android")
+))]
+#[test]
+fn serialize_advances_rip_and_preserves_registers_and_flags() {
+    for mode in [GuestMode::X86, GuestMode::X86_64] {
+        let request = CompileRequest::new(0x1000)
+            .with_guest_mode(mode)
+            .with_single_instruction();
+        let output = compile_request(&[0x0f, 0x01, 0xe8], request);
+        let mut context = GuestContext::default();
+        context.gpr[0] = 0x1234_5678;
+        context.set_rflags(0xad7);
+        let registers = context.gpr;
+        execute_block(&output, &mut context);
+        assert_eq!(
+            context.runtime.exit.exit_tag(),
+            Some(runtime::execution::ExitTag::Fallthrough)
+        );
+        assert_eq!(context.runtime.exit.rip, 0x1003);
+        assert_eq!(context.gpr, registers);
+        assert_eq!(context.reconstruct_rflags(), 0xad7);
+    }
 }
 
 #[test]

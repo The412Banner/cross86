@@ -159,6 +159,7 @@ pub enum FenceKind {
     Load,
     Store,
     Full,
+    Serialize,
 }
 
 impl FenceKind {
@@ -168,6 +169,7 @@ impl FenceKind {
             0 => Some(Self::Load),
             1 => Some(Self::Store),
             2 => Some(Self::Full),
+            3 => Some(Self::Serialize),
             _ => None,
         }
     }

@@ -445,6 +445,9 @@ impl CpuidTable {
     }
 
     fn function_07h(&self, leaf: u32) -> CpuidResult {
+        const FSRM: u32 = 1 << 4;
+        const SERIALIZE: u32 = 1 << 14;
+
         if leaf != 0 {
             return CpuidResult::default();
         }
@@ -479,7 +482,7 @@ impl CpuidTable {
                 | (vpclmulqdq << 10)
                 | (1 << 22) // RDPID
                 | (self.has(HostFeatures::WFXT) << 5), // WAITPKG
-            edx: (1 << 4), // FSRM
+            edx: FSRM | SERIALIZE,
         }
     }
 
@@ -953,6 +956,13 @@ mod tests {
     fn adx_is_advertised_to_guests() {
         let table = CpuidTable::new(HostFeatures::empty(), 1, TscClock::raw());
         assert_ne!(table.run(7, 0).ebx & (1 << 19), 0);
+    }
+
+    #[test]
+    fn serialize_is_advertised_only_on_leaf_7_subleaf_zero() {
+        let table = default_table();
+        assert_ne!(table.run(7, 0).edx & (1 << 14), 0);
+        assert_eq!(table.run(7, 1).edx & (1 << 14), 0);
     }
 
     #[test]

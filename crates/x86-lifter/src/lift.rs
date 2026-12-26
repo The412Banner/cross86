@@ -1449,6 +1449,30 @@ mod tests {
     }
 
     #[test]
+    fn serialize_lifts_to_one_serializing_fence_in_both_modes() -> Result<(), LiftError> {
+        use aarch64_ir::FenceKind;
+
+        for (mode, bits) in [(GuestMode::X86, 32), (GuestMode::X86_64, 64)] {
+            let inst =
+                Decoder::with_ip(bits, &[0x0f, 0x01, 0xe8], 0x1000, DecoderOptions::AMD).decode();
+            assert_eq!(inst.code(), iced_x86::Code::Serialize);
+            assert_eq!(inst.op_count(), 0);
+            assert_eq!(inst.next_ip(), 0x1003);
+            let block = DecodedBlock::new(core::slice::from_ref(&inst), BlockEntry::Primary);
+            let mut ir = lift(mode, options(), &[block])?;
+            aarch64_ir::optimize(&mut ir, false);
+            assert_eq!(aarch64_ir::verify(&ir), Ok(()));
+            let fences: Vec<_> = ir
+                .instructions()
+                .filter(|(_, i)| i.opcode() == Opcode::Fence)
+                .map(|(_, i)| FenceKind::decode(i.aux()))
+                .collect();
+            assert_eq!(fences, [Some(FenceKind::Serialize)]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn windows_int81_reads_the_raw_counter_at_block_end_and_in_the_body() -> Result<(), LiftError> {
         use aarch64_ir::{
             BitRange, ExitReason, ExitTarget, StateSlot, TerminatorKind, TimestampOrder,

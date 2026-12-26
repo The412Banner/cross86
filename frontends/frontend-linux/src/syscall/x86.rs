@@ -463,7 +463,7 @@ impl LinuxSyscallDispatcher {
         let args = X86SyscallArgs::capture(guest);
         let syscall = X86Sysno::from_nr(args.number);
 
-        if thread.seccomp_ref().filters_installed() {
+        if thread.seccomp_ref().needs_dispatch() {
             let seccomp_data = SeccompData {
                 nr: args.number as u32,
                 arch: crate::seccomp::AUDIT_ARCH_I386,
