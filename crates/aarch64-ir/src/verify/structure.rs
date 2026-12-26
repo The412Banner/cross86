@@ -38,11 +38,18 @@ pub(super) fn verify(superblock: &SuperBlock) -> Result<Ownership, VerifyError> 
         let Some(block) = inst_blocks[inst.index()] else {
             return Err(VerifyError::OrphanInstruction(inst));
         };
-        if !instruction
-            .opcode()
-            .signature()
-            .accepts(instruction.operand_count(), instruction.result_count())
-        {
+        let valid_arity = if instruction.opcode() == Opcode::Nop {
+            instruction.operand_count() == 0
+                && superblock
+                    .results(inst)
+                    .is_some_and(|values| values.iter().all(|v| v.use_count() == 0))
+        } else {
+            instruction
+                .opcode()
+                .signature()
+                .accepts(instruction.operand_count(), instruction.result_count())
+        };
+        if !valid_arity {
             return Err(VerifyError::BadOpcodeArity(inst, instruction.opcode()));
         }
         if let Some(source) = instruction.source()

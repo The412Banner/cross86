@@ -65,6 +65,26 @@ mod tests {
     };
 
     #[test]
+    fn removed_instruction_cannot_define_a_live_value() -> Result<(), crate::BuildError> {
+        let mut builder = SuperBlockBuilder::new(GuestMode::X86_64)?;
+        let source = builder.add_source(GuestSource::new(0x1000))?;
+        let mut block = builder.block(builder.entry())?;
+        let value = block.vector_zero(source, Type::V128)?;
+        block.write_state(source, value, crate::StateSlot::Vector(0))?;
+        block.exit(Some(source), ExitReason::Direct, ExitTarget::Guest(0x2000))?;
+        let mut ir = builder.finish()?;
+        let (inst, _) = ir
+            .defining_instruction(value)
+            .ok_or(crate::BuildError::InvalidValue(value))?;
+        ir.remove_instruction(inst);
+        assert_eq!(
+            verify(&ir),
+            Err(VerifyError::BadOpcodeArity(inst, Opcode::Nop))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn verify_rejects_nzcv_clobbering_compare_branch_into_nzcv_consumer() {
         let mut builder = SuperBlockBuilder::new(GuestMode::X86_64).unwrap();
         let source = builder.add_source(GuestSource::new(0x1000)).unwrap();

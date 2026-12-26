@@ -1391,6 +1391,9 @@ impl<'a> BlockBuilder<'a, Open> {
         }
         let mut hint = hints::OPCODE_HINTS[opcode as usize];
         match opcode {
+            Opcode::VectorConstant if aux == crate::VectorConstantKind::ReverseDwords.encode() => {
+                hint |= hints::REVERSE_DWORDS;
+            }
             Opcode::Immediate | Opcode::Add | Opcode::AddShift | Opcode::VectorExtend
                 if result_count == 1 =>
             {

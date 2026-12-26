@@ -4439,6 +4439,355 @@ fn pshufd_half_rotation_lowers_to_one_ext() {
     );
 }
 
+mod sha1 {
+    use super::*;
+
+    const K: [u32; 4] = [0x5a82_7999, 0x6ed9_eba1, 0x8f1b_bcdc, 0xca62_c1d6];
+
+    fn rounds(mut abcd: [u32; 4], mut e: u32, wk: [u32; 4], kind: usize) -> [u32; 4] {
+        for word in wk {
+            let [a, b, c, d] = abcd;
+            let f = match kind {
+                0 => (b & c) | (!b & d),
+                2 => (b & c) | (b & d) | (c & d),
+                _ => b ^ c ^ d,
+            };
+            let t = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(word);
+            abcd = [t, a, b.rotate_left(30), c];
+            e = d;
+        }
+        abcd
+    }
+
+    #[test]
+    fn scalar_e_matches_addition_in_the_last_x86_lane() {
+        let edges = [
+            0u32,
+            1,
+            2,
+            3,
+            0x7fff_ffff,
+            0x8000_0000,
+            0xffff_fffe,
+            u32::MAX,
+        ];
+        for (kind, k) in K.into_iter().enumerate() {
+            for a in edges {
+                for w in edges {
+                    let abcd = [a, !w, w ^ a, !a];
+                    let e = a.rotate_left(30);
+                    let mut msg = [!w, a, !a, w];
+                    let mut next = msg;
+                    next[3] = next[3].wrapping_add(e);
+                    msg.reverse();
+                    next.reverse();
+                    assert_eq!(
+                        rounds(abcd, 0, next.map(|x| x.wrapping_add(k)), kind),
+                        rounds(abcd, e, msg.map(|x| x.wrapping_add(k)), kind)
+                    );
+                }
+            }
+        }
+    }
+
+    fn compile_sha1(bytes: &[u8]) -> crate::Aarch64CompileOutput {
+        let output = compile_with(
+            bytes,
+            CompileRequest::new(0x1000),
+            HostFeatures::SHA,
+            TranslationOptions::default(),
+        );
+        assert_eq!(output.guest_end, 0x1000 + bytes.len() as u64);
+        output
+    }
+
+    fn movaps(dst: u8, src: u8) -> [u8; 3] {
+        [0x0f, 0x28, 0xc0 | (dst << 3) | src]
+    }
+
+    fn nexte(dst: u8, src: u8) -> [u8; 4] {
+        [0x0f, 0x38, 0xc8, 0xc0 | (dst << 3) | src]
+    }
+
+    fn rnds4(src: u8, kind: u8) -> [u8; 5] {
+        [0x0f, 0x3a, 0xcc, 0xc0 | src, kind]
+    }
+
+    fn schedule(bytes: &mut Vec<u8>, dst: u8) {
+        let lane = |offset| 4 + (dst + offset) % 4;
+        let base = 0xc0 | (dst << 3);
+        bytes.extend([0x0f, 0x38, 0xc9, base | lane(1)]);
+        bytes.extend([0x66, 0x0f, 0xef, base | lane(2)]);
+        bytes.extend([0x0f, 0x38, 0xca, base | lane(3)]);
+    }
+
+    fn hot_loop() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend(movaps(2, 0));
+        bytes.extend(rnds4(1, 0));
+        bytes.extend(movaps(1, 0));
+        bytes.extend(nexte(2, 5));
+        schedule(&mut bytes, 4);
+        bytes.extend(rnds4(2, 0));
+        bytes.extend(nexte(1, 4));
+        bytes.extend([0x66, 0x0f, 0x6f, 0xd0]);
+        bytes.extend(rnds4(1, 0));
+        bytes.extend(movaps(1, 0));
+        bytes
+    }
+
+    fn compression() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend(movaps(3, 0));
+        bytes.extend([0x66, 0x44, 0x0f, 0x6f, 0xc1]);
+        bytes.extend([0x66, 0x0f, 0xfe, 0xcc]);
+        for group in 0..20 {
+            let msg = 4 + group % 4;
+            let e = 1 + group % 2;
+            if group >= 4 {
+                schedule(&mut bytes, msg);
+            }
+            if group != 0 {
+                bytes.extend(nexte(e, msg));
+            }
+            bytes.extend(movaps(3 - e, 0));
+            bytes.extend(rnds4(e, group / 5));
+        }
+        bytes.extend([0x66, 0x0f, 0xfe, 0xc3]);
+        bytes.extend([0x41, 0x0f, 0x38, 0xc8, 0xc8]);
+        bytes
+    }
+
+    #[test]
+    fn rounds_keep_state_in_arm_order_across_moves() {
+        let code = compile_sha1(&hot_loop());
+        let words = &code.code_words()
+            [code.body_word_offset() as usize..code.epilogue_offset() as usize / 4];
+        let count = |mask: u32, opcode: u32| words.iter().filter(|&&w| w & mask == opcode).count();
+        assert_eq!(count(0xffe0_fc00, enc::sha1c(0, 0, 0)), 3);
+        assert_eq!(count(0xffff_fc00, enc::sha1su1(0, 0)), 1);
+        assert_eq!(count(0xffff_fc00, enc::sha1h(0, 0)), 2);
+        assert_eq!(count(0xffe0_fc00, enc::tbl_vec(1, 0, 0, 0, 0)), 8);
+        assert_eq!(count(0xffe0_fc00, enc::add_vec(1, 2, 0, 0, 0)), 3);
+        assert_eq!(count(0xffe0_fc00, enc::dup_elem(1, 0, 0, 0)), 1);
+        assert_eq!(count(0xffe0_8400, enc::ins_elem(0, 0, 0, 0)), 0);
+        for blend in [enc::bsl_vec, enc::bit_vec, enc::bif_vec] {
+            assert_eq!(count(0xffe0_fc00, blend(1, 0, 0, 0)), 0);
+        }
+        assert!(words.len() <= 26, "hot loop emitted {} words", words.len());
+    }
+
+    #[test]
+    fn compression_keeps_only_live_message_inserts() {
+        let code = compile_sha1(&compression());
+        let words = &code.code_words()
+            [code.body_word_offset() as usize..code.epilogue_offset() as usize / 4];
+        let count = |mask: u32, opcode: u32| words.iter().filter(|&&w| w & mask == opcode).count();
+        assert_eq!(count(0xffe0_fc00, enc::sha1c(0, 0, 0)), 5);
+        assert_eq!(count(0xffe0_fc00, enc::sha1p(0, 0, 0)), 10);
+        assert_eq!(count(0xffe0_fc00, enc::sha1m(0, 0, 0)), 5);
+        assert_eq!(count(0xffff_fc00, enc::sha1su1(0, 0)), 16);
+        assert_eq!(count(0xffff_fc00, enc::sha1h(0, 0)), 20);
+        assert_eq!(count(0xffe0_8400, enc::ins_elem(0, 0, 0, 0)), 2);
+        assert!(count(0xffe0_fc00, enc::tbl_vec(1, 0, 0, 0, 0)) <= 39);
+        assert!(
+            words.len() <= 182,
+            "compression emitted {} words",
+            words.len()
+        );
+    }
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_os = "linux", target_os = "android"),
+        not(feature = "arm64ec-abi-test")
+    ))]
+    mod native {
+        use super::*;
+
+        fn has_sha1() -> bool {
+            #[cfg(target_os = "macos")]
+            {
+                cfg!(target_feature = "sha2")
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            unsafe {
+                libc::getauxval(libc::AT_HWCAP) & libc::HWCAP_SHA1 != 0
+            }
+        }
+
+        fn xmm(mut words: [u32; 4]) -> [u8; 16] {
+            words.reverse();
+            pack(words)
+        }
+
+        fn pack(words: [u32; 4]) -> [u8; 16] {
+            let mut bytes = [0; 16];
+            for (lane, word) in bytes.chunks_exact_mut(4).zip(words) {
+                lane.copy_from_slice(&word.to_le_bytes());
+            }
+            bytes
+        }
+
+        #[test]
+        fn nexte_survives_rounds_and_overlapping_inputs() {
+            if !has_sha1() {
+                return;
+            }
+            for (kind, k) in K.into_iter().enumerate() {
+                for src in [0, 1, 2] {
+                    let mut bytes = nexte(1, src).to_vec();
+                    bytes.extend(rnds4(1, kind as u8));
+                    let code = compile_sha1(&bytes);
+                    for a in [0u32, 1, 0x8000_0000, u32::MAX] {
+                        let mut ctx = GuestContext::default();
+                        let abcd = [!a, 0x7fff_ffff, a, 0x0123_4567];
+                        let inputs = [abcd, [a, 7, 8, 9], [u32::MAX, 0, !a, a]];
+                        let mut msg = inputs[usize::from(src)];
+                        msg[0] = msg[0].wrapping_add(a.rotate_left(30));
+                        let expected = rounds(abcd, 0, msg.map(|w| w.wrapping_add(k)), kind);
+                        ctx.xmm[..3].copy_from_slice(&inputs.map(xmm));
+                        execute_block(&code, &mut ctx);
+                        assert_eq!(ctx.xmm[0], xmm(expected));
+                        assert_eq!(ctx.xmm[1], xmm(msg));
+                        assert_eq!(ctx.xmm[2], xmm(inputs[2]));
+                    }
+                }
+            }
+        }
+
+        fn digest(code: &crate::Aarch64CompileOutput, message: &[u8]) -> [u8; 20] {
+            let mut ctx = GuestContext::default();
+            ctx.xmm[0] = xmm([0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476]);
+            ctx.xmm[1] = xmm([0xc3d2_e1f0, 0, 0, 0]);
+            let mut padded = message.to_vec();
+            padded.push(0x80);
+            padded.resize((padded.len() + 8).next_multiple_of(64) - 8, 0);
+            padded.extend((message.len() as u64 * 8).to_be_bytes());
+            for block in padded.chunks_exact(64) {
+                for (reg, chunk) in ctx.xmm[4..8].iter_mut().zip(block.chunks_exact(16)) {
+                    reg.copy_from_slice(chunk);
+                    reg.reverse();
+                }
+                execute_block(code, &mut ctx);
+            }
+            let mut result = [0; 20];
+            result[..16].copy_from_slice(&ctx.xmm[0]);
+            result[..16].reverse();
+            result[16..].copy_from_slice(&ctx.xmm[1][12..]);
+            result[16..].reverse();
+            result
+        }
+
+        #[test]
+        fn all_eighty_rounds_match_known_digests() {
+            if !has_sha1() {
+                return;
+            }
+            let code = compile_sha1(&compression());
+            assert_eq!(
+                digest(&code, b""),
+                [
+                    0xda, 0x39, 0xa3, 0xee, 0x5e, 0x6b, 0x4b, 0x0d, 0x32, 0x55, 0xbf, 0xef, 0x95,
+                    0x60, 0x18, 0x90, 0xaf, 0xd8, 0x07, 0x09
+                ]
+            );
+            assert_eq!(
+                digest(&code, b"abc"),
+                [
+                    0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78,
+                    0x50, 0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d
+                ]
+            );
+            assert_eq!(
+                digest(
+                    &code,
+                    b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+                ),
+                [
+                    0x84, 0x98, 0x3e, 0x44, 0x1c, 0x3b, 0xd2, 0x6e, 0xba, 0xae, 0x4a, 0xa1, 0xf9,
+                    0x51, 0x29, 0xe5, 0xe5, 0x46, 0x70, 0xf1
+                ]
+            );
+            assert_eq!(
+                digest(&code, &[b'a'; 1000]),
+                [
+                    0x29, 0x1e, 0x9a, 0x6c, 0x66, 0x99, 0x49, 0x49, 0xb5, 0x7b, 0xa5, 0xe6, 0x50,
+                    0x36, 0x1e, 0x98, 0xfc, 0x36, 0xb1, 0xba
+                ]
+            );
+        }
+
+        #[test]
+        fn sha1h_and_rounds_handle_aliased_registers() -> Result<(), aarch64_ir::BuildError> {
+            use crate::compile::{AddressMode, CompilationBuffers, ContextBindings, RuntimeAbi};
+            use aarch64_ir::{
+                ExitReason, ExitTarget, GuestSource, Sha1RoundKind, SuperBlockBuilder, Type,
+            };
+
+            if !has_sha1() {
+                return Ok(());
+            }
+            let backend = Aarch64Backend::new(
+                HostFeatures::SHA,
+                TranslationOptions::default(),
+                runtime::platform::native_platform(),
+            );
+            let compiler = backend.compiler();
+            let req = CompileRequest::new(0x1000).with_single_instruction();
+            let source = Code {
+                rip: 0x1000,
+                bytes: &[0x90],
+            };
+            let decoded = compiler
+                .decode(req, &source, &mut CompilationBuffers::default())
+                .unwrap_or_else(|err| panic!("{err:?}"));
+            for (base, words, dst) in [(0, 2, 1), (0, 2, 2), (1, 2, 1), (0, 1, 1), (1, 1, 1)] {
+                let mut builder = SuperBlockBuilder::new(aarch64_ir::GuestMode::X86_64)?;
+                let s = builder.add_source(GuestSource::new(0x1000))?;
+                let mut b = builder.block(builder.entry())?;
+                let abcd = b.read_state(s, Type::V128, StateSlot::Vector(0))?;
+                let seed = b.read_state(s, Type::V128, StateSlot::Vector(1))?;
+                let wk = b.read_state(s, Type::V128, StateSlot::Vector(2))?;
+                let e = b.sha1_hash(s, seed)?;
+                b.write_state(s, e, StateSlot::Vector(1))?;
+                let v = [abcd, e, wk];
+                let result = b.sha1_rounds(s, v[base], e, v[words], Sha1RoundKind::Choose)?;
+                b.write_state(s, result, StateSlot::Vector(dst))?;
+                b.exit(Some(s), ExitReason::Direct, ExitTarget::Guest(0x1001))?;
+                let mut ir = builder.finish()?;
+                aarch64_ir::optimize(&mut ir, false);
+                let cfg = compiler.codegen_config(0, false, TranslationContext::BASELINE);
+                let machine = aarch64_codegen::compile(&ir, &ContextBindings, cfg)
+                    .unwrap_or_else(|err| panic!("{err:?}"));
+                let output = RuntimeAbi::lower(
+                    machine,
+                    req,
+                    &decoded,
+                    None,
+                    false,
+                    &source,
+                    AddressMode::Compact,
+                    false,
+                )
+                .unwrap_or_else(|err| panic!("{err:?}"));
+                let mut ctx = GuestContext::default();
+                let mut inputs = [[1, 2, 3, 4], [0x8000_0003u32, 5, 6, 7], [8, 9, 10, 11]];
+                ctx.xmm[..3].copy_from_slice(&inputs.map(pack));
+                inputs[1] = [inputs[1][0].rotate_left(30), 0, 0, 0];
+                inputs[usize::from(dst)] = rounds(inputs[base], inputs[1][0], inputs[words], 0);
+                execute_block(&output, &mut ctx);
+                assert_eq!(ctx.xmm[..3], inputs.map(pack));
+            }
+            Ok(())
+        }
+    }
+}
+
 #[test]
 fn aesenc_rewrites_the_guest_xmm_home_in_place() {
     let output = compile_with(
@@ -6382,7 +6731,7 @@ fn production_entry_executes_runtime_abi() {
         CompileRequest::new(0x1000).with_single_instruction(),
     );
     let mut context = GuestContext::default();
-    execute_single_instruction(&output, &mut context);
+    execute_block(&output, &mut context);
     assert_eq!(context.gpr[0], 42);
     assert_eq!(context.runtime.exit.exit_tag(), Some(ExitTag::Fallthrough));
     assert_eq!(context.runtime.exit.rip, 0x1007);
@@ -6412,7 +6761,7 @@ fn int81_single_step_matches_cntvct_and_preserves_flags() {
         let flags = RFLAGS_TF | 0x8d7;
         context.set_rflags(flags);
         let before = super::read_host_counter();
-        execute_single_instruction(&output, &mut context);
+        execute_block(&output, &mut context);
         let after = super::read_host_counter();
         assert_eq!(context.runtime.exit.exit_tag(), Some(ExitTag::Fallthrough));
         assert_eq!(context.runtime.exit.rip, 0x1002);
@@ -6438,7 +6787,7 @@ fn int81_single_step_matches_cntvct_and_preserves_flags() {
 
         let output = compile_request(bytes, request);
         let mut context = GuestContext::default();
-        execute_single_instruction(&output, &mut context);
+        execute_block(&output, &mut context);
         assert_eq!(context.runtime.exit.exit_tag(), Some(ExitTag::Trap));
         assert_eq!(context.runtime.exit.rip, 0x1000);
         assert_eq!(
@@ -6462,97 +6811,58 @@ fn rdseed_software_fallback_returns_the_helper_result_with_carry_set() {
     context.runtime.helper_table_ptr = core::ptr::from_ref(&helpers) as u64;
     context.runtime.rng_state = 42;
     context.set_rflags(0x8d6);
-    execute_single_instruction(&output, &mut context);
+    execute_block(&output, &mut context);
     assert_eq!(context.runtime.exit.exit_tag(), Some(ExitTag::Fallthrough));
     assert_ne!(context.runtime.rng_state, 42);
     assert_eq!(context.gpr[0], context.runtime.rng_state);
     assert_eq!(context.arithmetic_flags, 1);
 }
 
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
-fn execute_single_instruction(
-    output: &super::output::Aarch64CompileOutput,
-    context: &mut GuestContext,
-) {
-    let bytes = core::mem::size_of_val(output.code_words());
-    let stubs = super::RuntimeStubs::new(HostFeatures::empty());
-    let stub_bytes = core::mem::size_of_val(stubs.words());
-    let memory = unsafe {
-        // SAFETY: the mapping is released before the test returns.
-        libc::mmap(
-            core::ptr::null_mut(),
-            bytes,
-            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-            libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
-            -1,
-            0,
-        )
-    };
-    assert_ne!(memory, libc::MAP_FAILED);
-    let stub_memory = unsafe {
-        // SAFETY: the mapping is released before the test returns.
-        libc::mmap(
-            core::ptr::null_mut(),
-            stub_bytes,
-            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-            libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
-            -1,
-            0,
-        )
-    };
-    assert_ne!(stub_memory, libc::MAP_FAILED);
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux", target_os = "android")
+))]
+fn execute_block(output: &super::output::Aarch64CompileOutput, context: &mut GuestContext) {
+    let platform = runtime::platform::native_platform();
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        platform,
+    );
+    let code = output.code_words();
+    let stubs = backend.shared_code();
+    let stub_offset = core::mem::size_of_val(code).next_multiple_of(16);
+    let size = stub_offset + core::mem::size_of_val(stubs);
+    let memory = (platform.map_exec_region)(size).unwrap_or_else(|| panic!("cannot map JIT code"));
+    let stub_base = memory + stub_offset;
+    (platform.begin_write_window)();
     unsafe {
-        // SAFETY: MAP_JIT permits writes while the per-thread write gate is disabled.
-        pthread_jit_write_protect_np(0);
-        core::ptr::copy_nonoverlapping(
-            output.code_words().as_ptr(),
-            memory.cast(),
-            output.code_words().len(),
-        );
-        core::ptr::copy_nonoverlapping(
-            stubs.words().as_ptr(),
-            stub_memory.cast(),
-            stubs.words().len(),
-        );
-        sys_icache_invalidate(memory.cast_const(), bytes);
-        sys_icache_invalidate(stub_memory.cast_const(), stub_bytes);
-        pthread_jit_write_protect_np(1);
+        core::ptr::copy_nonoverlapping(code.as_ptr(), memory as *mut u32, code.len());
+        core::ptr::copy_nonoverlapping(stubs.as_ptr(), stub_base as *mut u32, stubs.len());
     }
+    (platform.sync_instruction_visibility)(memory, size);
+    (platform.end_write_window)();
+    backend.prepare_guest_context(context, stub_base as u64);
 
-    let entry = unsafe {
-        // SAFETY: `memory` contains one complete AArch64 block using the runtime entry ABI.
-        core::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn(*mut GuestContext) -> u64>(
-            memory,
-        )
-    };
-    let stub_base = stub_memory as u64;
-    context.runtime.jit_dispatch_entry = stubs.dispatch_entry(stub_base);
-    context.runtime.jit_native_exit_entry = stubs.native_exit_entry(stub_base);
-    context.backend.helper_call_entry = stubs.helper_call_entry(stub_base);
-    context.backend.native_leaf_return_entry = stubs.native_leaf_return_entry(stub_base);
-    context.backend.native_jump_entry = stubs.native_jump_entry(stub_base);
-    context.runtime.jit_return_entry = stubs.return_entry(stub_base);
+    #[cfg(target_os = "linux")]
     let result = unsafe {
-        // SAFETY: the generated block receives a valid mutable guest context.
+        unsafe extern "C" {
+            fn cross86_run_host_block(entry: usize, context: *mut GuestContext) -> u64;
+        }
+        cross86_run_host_block(memory, context)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let result = unsafe {
+        let entry =
+            core::mem::transmute::<usize, unsafe extern "C" fn(*mut GuestContext) -> u64>(memory);
         entry(context)
     };
-
+    assert!((platform.unmap_exec_region)(memory, size));
     assert_eq!(
         result,
-        encode_host_exit(),
-        "generated code: {:08x?}",
-        output.code_words()
+        runtime::execution::encode_host_exit(),
+        "generated code {code:08x?}"
     );
-    let unmap = unsafe {
-        // SAFETY: `memory` and `bytes` describe the mapping created above.
-        libc::munmap(memory, bytes)
-    };
-    assert_eq!(unmap, 0);
-    let unmap = unsafe {
-        // SAFETY: `stub_memory` and `stub_bytes` describe the mapping created above.
-        libc::munmap(stub_memory, stub_bytes)
-    };
-    assert_eq!(unmap, 0);
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
