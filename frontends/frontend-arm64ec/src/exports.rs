@@ -2,6 +2,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use runtime::telemetry::Cross86Telemetry;
+use windows_aarch64::memory::allocation_affects_committed_pages;
 
 use crate::abi::{
     Arm64EcContext, Arm64EcExtendedContext, CONTEXT_AMD64_FULL, CONTEXT_CONTROL_WORD, CONTEXT_CS,
@@ -45,7 +46,6 @@ const THREAD_SUSPEND_RESUME: u32 = 0x0002;
 const THREAD_GET_CONTEXT: u32 = 0x0008;
 const THREAD_QUERY_INFORMATION: u32 = 0x0040;
 const MEM_RESET: u32 = 0x0008_0000;
-const MEM_RESET_UNDO: u32 = 0x0100_0000;
 const PAGE_EXECUTE_MASK: u32 = 0x10 | 0x20 | 0x40 | 0x80;
 const PAGE_WRITABLE_MASK: u32 = 0x04 | 0x08 | 0x40 | 0x80;
 #[unsafe(no_mangle)]
@@ -352,8 +352,9 @@ pub extern "system" fn NotifyMemoryAlloc(
     after: i32,
     status: i32,
 ) {
+    let affects_pages = allocation_affects_committed_pages(allocation_type);
     if after == 0 {
-        if address.is_null() || size == 0 {
+        if !affects_pages || address.is_null() || size == 0 {
             let _ = memory_events::begin_without_invalidation(EventKind::Allocate, None);
         } else {
             let _ = memory_events::begin(EventKind::Allocate, range(address, size));
@@ -361,23 +362,19 @@ pub extern "system" fn NotifyMemoryAlloc(
         return;
     }
     let pending = memory_events::finish(EventKind::Allocate);
-    let reset = allocation_type & MEM_RESET != 0;
-    if status == STATUS_SUCCESS && allocation_type & MEM_RESET_UNDO == 0 {
-        crate::syscall_fastpath::invalidate();
+    if !affects_pages || status != STATUS_SUCCESS {
+        return;
     }
+    crate::syscall_fastpath::invalidate();
     if let Some(pending) = pending
-        && status == STATUS_SUCCESS
-        && allocation_type & MEM_RESET_UNDO == 0
-        && (reset || protection & PAGE_EXECUTE_MASK != 0)
+        && (allocation_type & MEM_RESET != 0 || protection & PAGE_EXECUTE_MASK != 0)
     {
-        update_cached_metadata(
-            pending.or_else(|| range(address, size)),
-            MetadataUpdateKind::Remove,
-        );
+        let affected = pending.or_else(|| range(address, size));
+        update_cached_metadata(affected, MetadataUpdateKind::Remove);
         record_invalidation(
             &Cross86Telemetry.arm64ec_alloc_requests,
             &Cross86Telemetry.arm64ec_alloc_removed,
-            invalidate_range(pending.or_else(|| range(address, size))),
+            invalidate_range(affected),
         );
     }
 }

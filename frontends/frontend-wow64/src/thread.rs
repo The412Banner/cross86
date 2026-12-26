@@ -1,6 +1,7 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::ffi::c_void;
+use core::mem::MaybeUninit;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -11,14 +12,17 @@ use runtime::context::{
 use runtime::execution::{ExitRecord, ExitTag, IntegerDivide, LegacyStateFormat};
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 use runtime::frontend::FrontendThread;
-use runtime::helpers::{integer_divide, restore_legacy_state, save_legacy_state};
+use runtime::helpers::{
+    integer_divide, legacy_state_written_ranges, restore_legacy_state, save_legacy_state,
+};
 use runtime::{EngineThread, ExecutionResult};
 use spin::Mutex;
 
 use crate::abi::{
-    NativeContext, UnixCallFrame, WOW64_CONTEXT_CONTROL, WOW64_CONTEXT_EXTENDED_REGISTERS,
-    WOW64_CONTEXT_FLOATING_POINT, WOW64_CONTEXT_INTEGER, WOW64_CONTEXT_SEGMENTS, Wow64Context,
-    Wow64FloatingSaveArea,
+    NativeContext, UnixCallFrame, WOW64_CONTEXT_ALL, WOW64_CONTEXT_CONTROL,
+    WOW64_CONTEXT_EXTENDED_REGISTERS, WOW64_CONTEXT_FLOATING_POINT, WOW64_CONTEXT_INTEGER,
+    WOW64_CONTEXT_SEGMENTS, WOW64_CONTEXT_XSTATE, Wow64Context, Wow64FloatingSaveArea,
+    XSTATE_MASK_AVX, XStateHeader, YmmHigh,
 };
 use crate::exception::HostException;
 use crate::memory::Wow64Frontend;
@@ -167,7 +171,17 @@ impl ThreadState {
         }
     }
 
-    pub fn load(&mut self, source: &Wow64Context) {
+    fn load_cpu_area(&mut self) -> bool {
+        let Some(area) = ntdll::current_cpu_area() else {
+            return false;
+        };
+        let ymm = unsafe { Wow64Context::xstate(area.as_ptr()) }
+            .map(|(header, _)| unsafe { read_ymm(header) });
+        self.load(unsafe { area.as_ref() }, ymm);
+        true
+    }
+
+    pub fn load(&mut self, source: &Wow64Context, ymm: Option<YmmHigh>) {
         let flags = source.context_flags;
         if flags & WOW64_CONTEXT_INTEGER == WOW64_CONTEXT_INTEGER {
             self.context.gpr[Gpr::Rax.index()] = u64::from(source.eax);
@@ -194,12 +208,13 @@ impl ThreadState {
             self.context.gs_base = 0;
             self.context.segment_base_dirty = 0;
         }
-        load_floating_state(&mut self.context, source, flags);
+        load_floating_state(&mut self.context, source, ymm);
         self.context.runtime.fault = Default::default();
         self.host_exception = None;
     }
 
-    pub fn store(&mut self, target: &mut Wow64Context) {
+    pub unsafe fn store(&mut self, buffer: *mut Wow64Context) {
+        let target = unsafe { &mut *buffer };
         let flags = target.context_flags;
         if flags & WOW64_CONTEXT_INTEGER == WOW64_CONTEXT_INTEGER {
             target.eax = self.context.gpr[Gpr::Rax.index()] as u32;
@@ -223,7 +238,7 @@ impl ThreadState {
             target.seg_es = u32::from(self.context.es);
             target.seg_ds = u32::from(self.context.ds);
         }
-        store_floating_state(&mut self.context, target, flags);
+        unsafe { store_floating_state(&mut self.context, buffer) };
     }
 
     fn settle_write_fault(&self, fault_addr: u64) -> bool {
@@ -240,11 +255,10 @@ impl ThreadState {
         // Native dispatch may re-enter after abandoning an earlier JIT frame.
         self.control.leave_guest();
         self.control.enter_guest();
-        let Some(cpu_area) = ntdll::current_cpu_area() else {
+        if !self.load_cpu_area() {
             self.control.leave_guest();
             return;
-        };
-        self.load(cpu_area);
+        }
         unsafe {
             write_tls(
                 TLS_CACHED_CALLRET,
@@ -416,11 +430,7 @@ impl ThreadState {
             let result =
                 unsafe { dispatch(frame.handle, frame.id, frame.args as usize as *mut c_void) };
             self.resume_from_system_service(suspend_sequence);
-            if self.context.rip == entry {
-                self.context.gpr[Gpr::Rax.index()] = result;
-                self.context.gpr[Gpr::Rsp.index()] = u64::from(return_stack);
-                self.context.rip = u64::from(return_ip);
-            }
+            complete_syscall(&mut self.context, entry, result, return_stack, return_ip);
             return true;
         }
 
@@ -459,21 +469,24 @@ impl ThreadState {
                 .bnet_force_x86
                 .after_syscall(number, u64::from(args_addr), status);
         }
-        let result = u64::from(status);
         self.resume_from_system_service(suspend_sequence);
 
-        if self.context.rip == entry {
-            self.context.gpr[Gpr::Rax.index()] = result;
-            self.context.gpr[Gpr::Rsp.index()] = u64::from(return_stack);
-            self.context.rip = u64::from(return_ip);
-        }
+        complete_syscall(
+            &mut self.context,
+            entry,
+            u64::from(status),
+            return_stack,
+            return_ip,
+        );
         true
     }
 
     fn publish_context(&mut self) {
-        if let Some(cpu_area) = ntdll::current_cpu_area() {
-            cpu_area.context_flags = crate::abi::WOW64_CONTEXT_ALL;
-            self.store(cpu_area);
+        if let Some(mut cpu_area) = ntdll::current_cpu_area() {
+            unsafe {
+                prepare_cpu_area(cpu_area.as_mut());
+                self.store(cpu_area.as_ptr());
+            }
         }
     }
 
@@ -486,10 +499,8 @@ impl ThreadState {
 
     fn resume_from_system_service(&mut self, sequence: u32) {
         self.control.enter_guest();
-        if self.control.suspend_sequence.load(Ordering::Acquire) != sequence
-            && let Some(cpu_area) = ntdll::current_cpu_area()
-        {
-            self.load(cpu_area);
+        if self.control.suspend_sequence.load(Ordering::Acquire) != sequence {
+            self.load_cpu_area();
         }
     }
 
@@ -507,17 +518,54 @@ impl Drop for ThreadState {
     }
 }
 
-fn load_floating_state(context: &mut GuestContext, source: &Wow64Context, flags: u32) {
+fn complete_syscall(
+    context: &mut GuestContext,
+    entry: u64,
+    result: u64,
+    return_stack: u32,
+    return_ip: u32,
+) {
+    if context.rip == entry {
+        context.gpr[Gpr::Rax.index()] = u64::from(result as u32);
+        context.gpr[Gpr::Rsp.index()] = u64::from(return_stack);
+        context.rip = u64::from(return_ip);
+    }
+}
+
+fn prepare_cpu_area(cpu_area: &mut Wow64Context) {
+    cpu_area.context_flags = WOW64_CONTEXT_ALL | (cpu_area.context_flags & WOW64_CONTEXT_XSTATE);
+}
+
+pub unsafe fn read_ymm(header: *const XStateHeader) -> YmmHigh {
+    if unsafe { ptr::addr_of!((*header).mask).read_unaligned() } & XSTATE_MASK_AVX == 0 {
+        return [[0; 16]; 8];
+    }
+    unsafe { header.add(1).cast::<YmmHigh>().read() }
+}
+
+#[repr(C, align(16))]
+struct AlignedFx([u8; 512]);
+
+fn load_floating_state(context: &mut GuestContext, source: &Wow64Context, ymm: Option<YmmHigh>) {
+    if source.has_xstate()
+        && let Some(ymm) = ymm
+    {
+        for (index, value) in ymm.into_iter().enumerate() {
+            context.set_ymm_hi_value(index, value);
+        }
+    }
+    let flags = source.context_flags;
     let has_fp = flags & WOW64_CONTEXT_FLOATING_POINT == WOW64_CONTEXT_FLOATING_POINT;
     let has_ext = flags & WOW64_CONTEXT_EXTENDED_REGISTERS == WOW64_CONTEXT_EXTENDED_REGISTERS;
     if has_ext {
+        let mut aligned = MaybeUninit::<AlignedFx>::uninit();
+        let mut fx = ptr::addr_of!(source.extended_registers);
+        if !fx.cast::<AlignedFx>().is_aligned() {
+            unsafe { ptr::copy_nonoverlapping(fx, aligned.as_mut_ptr().cast(), 1) };
+            fx = aligned.as_ptr().cast();
+        }
         unsafe {
-            restore_legacy_state(
-                context,
-                ptr::addr_of!(source.extended_registers) as u64,
-                LegacyStateFormat::Fx,
-                8,
-            );
+            restore_legacy_state(context, fx as u64, LegacyStateFormat::Fx, 8);
         }
     } else if has_fp {
         let mut fsave = [0_u8; 108];
@@ -595,17 +643,37 @@ fn derive_float_save_from_fx(
     })
 }
 
-fn store_floating_state(context: &mut GuestContext, target: &mut Wow64Context, flags: u32) {
+unsafe fn store_floating_state(context: &mut GuestContext, buffer: *mut Wow64Context) {
+    if let Some((header, _)) = unsafe { Wow64Context::xstate(buffer) } {
+        let header = header.cast_mut();
+        let ymm: YmmHigh = core::array::from_fn(|index| context.ymm_hi_value(index));
+        unsafe {
+            header.add(1).cast::<YmmHigh>().write(ymm);
+            if ymm != [[0; 16]; 8] {
+                let mask = ptr::addr_of_mut!((*header).mask);
+                mask.write_unaligned(mask.read_unaligned() | XSTATE_MASK_AVX);
+            }
+        }
+    }
+    let target = unsafe { &mut *buffer };
+    let flags = target.context_flags;
     let has_fp = flags & WOW64_CONTEXT_FLOATING_POINT == WOW64_CONTEXT_FLOATING_POINT;
     let has_ext = flags & WOW64_CONTEXT_EXTENDED_REGISTERS == WOW64_CONTEXT_EXTENDED_REGISTERS;
     if has_ext {
+        let mut aligned = MaybeUninit::<AlignedFx>::uninit();
+        let output = target.extended_registers.as_mut_ptr();
+        let fx = if output.cast::<AlignedFx>().is_aligned() {
+            output
+        } else {
+            aligned.as_mut_ptr().cast()
+        };
         unsafe {
-            save_legacy_state(
-                context,
-                ptr::addr_of_mut!(target.extended_registers) as u64,
-                LegacyStateFormat::Fx,
-                8,
-            );
+            save_legacy_state(context, fx as u64, LegacyStateFormat::Fx, 8);
+        }
+        if fx != output {
+            for &(start, end) in legacy_state_written_ranges(LegacyStateFormat::Fx, 8).as_slice() {
+                unsafe { ptr::copy_nonoverlapping(fx.add(start), output.add(start), end - start) };
+            }
         }
         if has_fp
             && let Some(float_save) = derive_float_save_from_fx(context, &target.extended_registers)
@@ -653,9 +721,7 @@ pub fn initialize_current() -> *mut ThreadState {
         ntdll::terminate_process(0xe086_0001);
     };
     let mut state = Box::new(ThreadState::new(process, handle));
-    if let Some(cpu_area) = ntdll::current_cpu_area() {
-        state.load(cpu_area);
-    }
+    state.load_cpu_area();
     let id = ntdll::current_thread_id();
     let control = Arc::clone(&state.control);
     if !process.register_thread(id, control, ptr::from_mut(&mut *state)) {
@@ -741,6 +807,172 @@ unsafe fn write_tls(index: usize, value: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::abi::{STATUS_UNSUCCESSFUL, WOW64_CONTEXT_XSTATE_BIT, Wow64ExtendedContext};
+
+    fn load_saved_state(guest: &mut GuestContext, saved: &Wow64ExtendedContext) {
+        let ymm = unsafe { Wow64Context::xstate(saved.as_ptr()) }
+            .map(|(header, _)| unsafe { read_ymm(header) });
+        load_floating_state(guest, &saved.context, ymm);
+    }
+
+    #[test]
+    fn syscall_return_zero_extends_status_and_respects_redirected_execution() {
+        let mut guest = GuestContext::default();
+        guest.rip = 0x1234;
+        let status = STATUS_UNSUCCESSFUL as u64;
+        assert_eq!(status, 0xffff_ffff_c000_0001);
+        complete_syscall(&mut guest, 0x1234, status, 0xffff_fffc, 0x8000_1000);
+        assert_eq!(guest.gpr[Gpr::Rax.index()], 0xc000_0001);
+        assert_eq!(guest.gpr[Gpr::Rsp.index()], 0xffff_fffc);
+        assert_eq!(guest.rip, 0x8000_1000);
+        complete_syscall(&mut guest, 0x1234, 0, 0, 0);
+        assert_eq!(guest.gpr[Gpr::Rax.index()], 0xc000_0001);
+        assert_eq!(guest.gpr[Gpr::Rsp.index()], 0xffff_fffc);
+        assert_eq!(guest.rip, 0x8000_1000);
+    }
+
+    #[test]
+    fn xstate_roundtrips_only_eight_logical_ymm_halves_with_partial_flags() {
+        for flags in [
+            WOW64_CONTEXT_XSTATE,
+            WOW64_CONTEXT_FLOATING_POINT | WOW64_CONTEXT_XSTATE,
+            WOW64_CONTEXT_EXTENDED_REGISTERS | WOW64_CONTEXT_XSTATE,
+            WOW64_CONTEXT_ALL | WOW64_CONTEXT_XSTATE,
+        ] {
+            let mut saved = Wow64ExtendedContext::new(Wow64Context {
+                context_flags: flags,
+                extended_registers: [0xaa; 512],
+                ..Wow64Context::default()
+            });
+            saved.xstate.header.mask = 0x80;
+            saved.xstate.header.compaction_mask = (1 << 63) | XSTATE_MASK_AVX;
+            saved.xstate.ymm.fill([0xee; 16]);
+            let mut guest = GuestContext::default();
+            guest.set_ymm_hi_values(core::array::from_fn(|i| [i as u8 + 1; 16]));
+            guest.ymm_hi_zero_bits = 1 << 3;
+            guest.xmm[0] = [0x55; 16];
+            guest.set_mxcsr(0x1f80);
+
+            unsafe { store_floating_state(&mut guest, saved.as_mut_ptr()) };
+            let expected: YmmHigh = core::array::from_fn(|i| guest.ymm_hi_value(i));
+            assert_eq!(saved.xstate.header.mask, 0x80 | XSTATE_MASK_AVX);
+            assert_eq!(
+                saved.xstate.header.compaction_mask,
+                (1 << 63) | XSTATE_MASK_AVX
+            );
+            assert_eq!(saved.xstate.ymm[..8], expected);
+            assert_eq!(saved.xstate.ymm[3], [0; 16]);
+            assert_eq!(saved.xstate.ymm[8..], [[0xee; 16]; 8]);
+            let has_fx =
+                flags & WOW64_CONTEXT_EXTENDED_REGISTERS == WOW64_CONTEXT_EXTENDED_REGISTERS;
+            let untouched = if has_fx { 0x120 } else { 0 };
+            assert!(
+                saved.context.extended_registers[untouched..]
+                    .iter()
+                    .all(|&byte| byte == 0xaa)
+            );
+
+            let mut restored = GuestContext::default();
+            restored.set_ymm_hi_values([[0xcc; 16]; 16]);
+            restored.ymm_hi_zero_bits = 0x1ff;
+            restored.xmm[0] = [0xbb; 16];
+            load_saved_state(&mut restored, &saved);
+            assert_eq!(restored.ymm_hi_values()[..8], expected);
+            assert_eq!(restored.ymm_hi[8..], [[0xcc; 16]; 8]);
+            assert_eq!(restored.ymm_hi_zero_bits, 1 << 8);
+            assert_eq!(
+                restored.xmm[0],
+                if has_fx { [0x55; 16] } else { [0xbb; 16] }
+            );
+        }
+    }
+
+    #[test]
+    fn missing_avx_mask_clears_ymm_and_zero_store_preserves_mask() {
+        let mut saved = Wow64ExtendedContext::new(Wow64Context {
+            context_flags: WOW64_CONTEXT_XSTATE,
+            ..Wow64Context::default()
+        });
+        saved.xstate.header.mask = 2;
+        saved.xstate.ymm.fill([0xff; 16]);
+        let mut guest = GuestContext::default();
+        guest.set_ymm_hi_values([[0xbb; 16]; 16]);
+        load_saved_state(&mut guest, &saved);
+        assert_eq!(guest.ymm_hi_values()[..8], [[0; 16]; 8]);
+        assert_eq!(guest.ymm_hi_values()[8..], [[0xbb; 16]; 8]);
+        for mask in [2, 2 | XSTATE_MASK_AVX] {
+            saved.xstate.header.mask = mask;
+            saved.xstate.ymm.fill([0xff; 16]);
+            unsafe { store_floating_state(&mut guest, saved.as_mut_ptr()) };
+            assert_eq!(saved.xstate.header.mask, mask);
+            assert_eq!(saved.xstate.ymm[..8], [[0; 16]; 8]);
+            assert_eq!(saved.xstate.ymm[8..], [[0xff; 16]; 8]);
+        }
+    }
+
+    #[test]
+    fn plain_context_has_no_suffix_and_publication_preserves_xstate_selection() {
+        let mut guest = GuestContext::default();
+        guest.set_ymm_hi_values([[0x45; 16]; 16]);
+        for flags in [
+            0,
+            WOW64_CONTEXT_XSTATE_BIT,
+            WOW64_CONTEXT_INTEGER,
+            WOW64_CONTEXT_ALL,
+        ] {
+            let mut plain = Wow64Context {
+                context_flags: flags,
+                ..Wow64Context::default()
+            };
+            assert!(unsafe { Wow64Context::xstate(&plain) }.is_none());
+            unsafe { store_floating_state(&mut guest, &mut plain) };
+            load_floating_state(&mut guest, &plain, None);
+            assert_eq!(guest.ymm_hi_values(), [[0x45; 16]; 16]);
+        }
+        let mut plain = Wow64Context::default();
+        prepare_cpu_area(&mut plain);
+        assert_eq!(plain.context_flags, WOW64_CONTEXT_ALL);
+        let mut extended = Wow64ExtendedContext::new(Wow64Context {
+            context_flags: WOW64_CONTEXT_XSTATE | 0x8000_0000,
+            ..Wow64Context::default()
+        });
+        prepare_cpu_area(&mut extended.context);
+        assert_eq!(
+            extended.context.context_flags,
+            WOW64_CONTEXT_ALL | WOW64_CONTEXT_XSTATE
+        );
+        unsafe { store_floating_state(&mut guest, extended.as_mut_ptr()) };
+        assert_eq!(extended.xstate.ymm[..8], [[0x45; 16]; 8]);
+    }
+
+    #[test]
+    fn truncated_or_out_of_range_xstate_leaves_both_sides_unchanged() {
+        let mut saved = Wow64ExtendedContext::new(Wow64Context {
+            context_flags: WOW64_CONTEXT_XSTATE,
+            ..Wow64Context::default()
+        });
+        saved.xstate.header.mask = XSTATE_MASK_AVX;
+        saved.xstate.ymm.fill([0x44; 16]);
+        let mut guest = GuestContext::default();
+        guest.set_ymm_hi_values([[0x99; 16]; 16]);
+        let valid = saved.ex;
+        for (offset, length) in [
+            (valid.xstate.offset, 0),
+            (valid.xstate.offset, 0xbf),
+            (-4, 0xc0),
+            (16, 0xc0),
+            (valid.xstate.offset + 1, valid.xstate.length),
+            (i32::MAX, u32::MAX),
+        ] {
+            saved.ex.xstate.offset = offset;
+            saved.ex.xstate.length = length;
+            load_saved_state(&mut guest, &saved);
+            assert_eq!(guest.ymm_hi_values(), [[0x99; 16]; 16]);
+            unsafe { store_floating_state(&mut guest, saved.as_mut_ptr()) };
+            assert_eq!(saved.xstate.ymm, [[0x44; 16]; 16]);
+            assert_eq!(saved.xstate.header.mask, XSTATE_MASK_AVX);
+        }
+    }
 
     #[test]
     fn floating_point_only_context_preserves_xmm_and_roundtrips_x87() {
@@ -756,7 +988,7 @@ mod tests {
         let mut saved = Wow64Context::default();
         saved.context_flags = WOW64_CONTEXT_FLOATING_POINT;
         saved.extended_registers = [0xff; 512];
-        store_floating_state(&mut guest, &mut saved, WOW64_CONTEXT_FLOATING_POINT);
+        unsafe { store_floating_state(&mut guest, &mut saved) };
 
         assert_eq!(guest.fp_control, 0x027f);
         assert_eq!(guest.x87_top, 7);
@@ -768,7 +1000,7 @@ mod tests {
         let mut restored = GuestContext::default();
         restored.xmm[0] = [0x5a; 16];
         restored.set_mxcsr(0x1f80);
-        load_floating_state(&mut restored, &saved, WOW64_CONTEXT_FLOATING_POINT);
+        load_floating_state(&mut restored, &saved, None);
 
         assert_eq!(restored.xmm[0], [0x5a; 16]);
         assert_eq!(restored.mxcsr, 0x1f80);
@@ -809,18 +1041,26 @@ mod tests {
 
         for (mut guest, expected_tag) in cases.into_iter().zip(expected_tags) {
             let mut baseline_guest = guest.clone();
-            let mut combined = Wow64Context::default();
-            store_floating_state(
-                &mut guest,
-                &mut combined,
-                WOW64_CONTEXT_FLOATING_POINT | WOW64_CONTEXT_EXTENDED_REGISTERS,
+            let mut combined = Wow64Context {
+                context_flags: WOW64_CONTEXT_FLOATING_POINT | WOW64_CONTEXT_EXTENDED_REGISTERS,
+                ..Wow64Context::default()
+            };
+            unsafe { store_floating_state(&mut guest, &mut combined) };
+
+            let mut fp_only = Wow64Context {
+                context_flags: WOW64_CONTEXT_FLOATING_POINT,
+                ..Wow64Context::default()
+            };
+            unsafe { store_floating_state(&mut baseline_guest, &mut fp_only) };
+
+            assert_eq!(
+                combined.float_save.tag_word & 0xffff,
+                u32::from(expected_tag)
             );
-
-            let mut fp_only = Wow64Context::default();
-            store_floating_state(&mut baseline_guest, &mut fp_only, WOW64_CONTEXT_FLOATING_POINT);
-
-            assert_eq!(combined.float_save.tag_word & 0xffff, u32::from(expected_tag));
-            assert_eq!(fp_only.float_save.tag_word & 0xffff, u32::from(expected_tag));
+            assert_eq!(
+                fp_only.float_save.tag_word & 0xffff,
+                u32::from(expected_tag)
+            );
 
             let combined_bytes = unsafe {
                 core::slice::from_raw_parts(

@@ -384,17 +384,20 @@ pub unsafe fn continue_execution(context: *mut NativeContext) -> ! {
     }
 }
 
-pub fn current_cpu_area() -> Option<&'static mut Wow64Context> {
+pub fn current_cpu_area() -> Option<ptr::NonNull<Wow64Context>> {
     let mut area = ptr::null_mut();
     let status = unsafe { RtlWow64GetCurrentCpuArea(ptr::null_mut(), &mut area, ptr::null_mut()) };
-    (status >= 0).then(|| unsafe { &mut *area.cast::<Wow64Context>() })
+    if status < 0 {
+        return None;
+    }
+    ptr::NonNull::new(area.cast())
 }
 
-pub fn get_thread_context(thread: Handle, context: &mut Wow64Context) -> NtStatus {
+pub unsafe fn get_thread_context(thread: Handle, context: *mut Wow64Context) -> NtStatus {
     unsafe { RtlWow64GetThreadContext(thread, context) }
 }
 
-pub fn set_thread_context(thread: Handle, context: &Wow64Context) -> NtStatus {
+pub unsafe fn set_thread_context(thread: Handle, context: *const Wow64Context) -> NtStatus {
     unsafe { RtlWow64SetThreadContext(thread, context) }
 }
 

@@ -524,7 +524,7 @@ impl NamedPipeConnector {
         let writable = ntdll::map_named_shared_section(&name, length)?;
         let image = unsafe {
             SharedImage::open(
-                writable.bytes_mut_unchecked(),
+                &mut *writable.bytes_mut_ptr(),
                 key.namespace.digest(),
                 key.image,
                 archive.archive_digest,
@@ -915,7 +915,7 @@ fn mapped_entry(
         if !archive_entry.relocated.load(Ordering::Relaxed) {
             // SAFETY: relocation_lock serializes archive writes, and this entry is not published
             // until the release store below. Entry code ranges never overlap.
-            let bytes = unsafe { owner.mapping.bytes_mut_unchecked() };
+            let bytes = unsafe { &mut *owner.mapping.bytes_mut_ptr() };
             archive_entry.layout.apply_relocations(bytes, bases).ok()?;
             let code = archive_entry.layout.code_range();
             ntdll::flush_instruction_cache(owner.mapping.address() + code.start, code.len());

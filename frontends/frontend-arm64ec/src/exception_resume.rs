@@ -167,15 +167,10 @@ impl ExceptionStack {
         let Some(resume) = self.frames.last() else {
             return false;
         };
-        let Some(continuation) = resume.continuation else {
+        let (Some(continuation), Some(context)) = (resume.continuation, resume.context) else {
             return false;
         };
-        let context = unsafe {
-            resume
-                .context
-                .expect("redirected continuation retains its context")
-                .as_ref()
-        };
+        let context = unsafe { context.as_ref() };
         let baseline = resume.baseline.clone();
         let auxiliary_flags = resume.auxiliary_flags;
 

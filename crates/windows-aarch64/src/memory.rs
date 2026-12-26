@@ -1,5 +1,14 @@
 use runtime::memory::SmcTracker;
 
+const MEM_COMMIT: u32 = 0x1000;
+const MEM_RESERVE: u32 = 0x2000;
+const MEM_RESET_UNDO: u32 = 0x0100_0000;
+
+pub const fn allocation_affects_committed_pages(allocation_type: u32) -> bool {
+    allocation_type & MEM_RESET_UNDO == 0
+        && allocation_type & (MEM_COMMIT | MEM_RESERVE) != MEM_RESERVE
+}
+
 /// Computes the protection to use while interposing on writes to a code page.
 pub fn write_guard(protection: u32) -> Option<u32> {
     const PAGE_GUARD: u32 = 0x100;
@@ -43,7 +52,6 @@ pub fn guest_protection_region(
     region: MemoryRegion,
     mut query: impl FnMut(u64) -> Option<MemoryRegion>,
 ) -> Option<(u32, u64)> {
-    const MEM_COMMIT: u32 = 0x1000;
     if region.attributes.state != MEM_COMMIT
         || !tracker.write_guards_in_range(region.start, region.end.saturating_add(1))
     {
@@ -130,6 +138,28 @@ pub fn executable_extent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allocation_notifications_distinguish_reservation_from_commit_and_reset() {
+        const MEM_RESET: u32 = 0x0008_0000;
+        const MEM_TOP_DOWN: u32 = 0x0010_0000;
+        for (flags, affects_pages) in [
+            (MEM_RESERVE, false),
+            (MEM_RESERVE | MEM_TOP_DOWN, false),
+            (MEM_COMMIT, true),
+            (MEM_COMMIT | MEM_RESERVE, true),
+            (MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN, true),
+            (MEM_RESET, true),
+            (MEM_RESET_UNDO, false),
+            (MEM_RESET_UNDO | MEM_COMMIT, false),
+        ] {
+            assert_eq!(
+                allocation_affects_committed_pages(flags),
+                affects_pages,
+                "{flags:#x}"
+            );
+        }
+    }
 
     #[test]
     fn queries_a_uniform_executable_allocation_by_region() {

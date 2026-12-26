@@ -1161,8 +1161,8 @@ impl MappedSection {
         unsafe { core::slice::from_raw_parts(self.address.cast(), self.len) }
     }
 
-    pub(crate) unsafe fn bytes_mut_unchecked(&self) -> &mut [u8] {
-        unsafe { core::slice::from_raw_parts_mut(self.address.cast(), self.len) }
+    pub(crate) fn bytes_mut_ptr(&self) -> *mut [u8] {
+        ptr::slice_from_raw_parts_mut(self.address.cast(), self.len)
     }
 
     pub(crate) fn address(&self) -> usize {
