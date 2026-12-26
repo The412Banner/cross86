@@ -32,8 +32,8 @@ const CONTEXT_AMD64_OFFSET: usize = align_up(
 const THREAD_BLOCK_SIZE: usize =
     CONTEXT_AMD64_OFFSET + core::mem::size_of::<Arm64EcExtendedContext>();
 const _: () = {
-    assert!(THREAD_STATE_OFFSET % core::mem::align_of::<thread::ThreadState>() == 0);
-    assert!(CONTEXT_AMD64_OFFSET % core::mem::align_of::<Arm64EcExtendedContext>() == 0);
+    assert!(THREAD_STATE_OFFSET.is_multiple_of(core::mem::align_of::<thread::ThreadState>()));
+    assert!(CONTEXT_AMD64_OFFSET.is_multiple_of(core::mem::align_of::<Arm64EcExtendedContext>()));
     assert!(
         CONTEXT_AMD64_OFFSET >= THREAD_STATE_OFFSET + core::mem::size_of::<thread::ThreadState>()
     );
@@ -744,12 +744,8 @@ fn record_invalidation(requests: &AtomicU64, removed: &AtomicU64, result: Option
 }
 
 fn invalidate_range(range: Option<MemoryRange>) -> Option<usize> {
-    let Some(range) = range else {
-        return None;
-    };
-    let Some(process) = process::get() else {
-        return None;
-    };
+    let range = range?;
+    let process = process::get()?;
     if ntdll::uses_wine_synchronous_notifications() {
         process.defer_code_invalidation(range.start, range.end);
         return Some(0);
@@ -778,9 +774,7 @@ fn invalidate_range_reusable_preserving_images(range: Option<MemoryRange>) -> Op
 }
 
 fn invalidate_code(address: *const c_void, size: usize) -> Option<usize> {
-    let Some(process) = process::get() else {
-        return None;
-    };
+    let process = process::get()?;
     if address.is_null() {
         update_cached_metadata(None, MetadataUpdateKind::Poison);
         if ntdll::uses_wine_synchronous_notifications() {
@@ -789,9 +783,7 @@ fn invalidate_code(address: *const c_void, size: usize) -> Option<usize> {
         }
         return Some(process.engine.invalidate_all());
     }
-    let Some(range) = range(address.cast_mut(), size) else {
-        return None;
-    };
+    let range = range(address.cast_mut(), size)?;
     update_cached_metadata(Some(range), MetadataUpdateKind::Poison);
     if ntdll::uses_wine_synchronous_notifications() {
         process.defer_engine_invalidation(range.start, range.end);

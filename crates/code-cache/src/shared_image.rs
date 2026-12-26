@@ -275,7 +275,7 @@ impl SharedImage {
     }
 
     pub unsafe fn from_raw(base: *mut u8, len: usize) -> Result<Self, SharedImageError> {
-        if base.is_null() || (base as usize) % align_of::<SharedHeader>() != 0 {
+        if base.is_null() || !(base as usize).is_multiple_of(align_of::<SharedHeader>()) {
             return Err(SharedImageError::Misaligned);
         }
         if len < minimum_len_for(len) {
@@ -747,7 +747,7 @@ impl SharedEntry {
     pub fn code_words(&self) -> Result<&[u32], SharedImageError> {
         let (payload, layout) = self.layout()?;
         let code = &payload[layout.code];
-        if (code.as_ptr() as usize) % align_of::<u32>() != 0 {
+        if !(code.as_ptr() as usize).is_multiple_of(align_of::<u32>()) {
             return Err(SharedImageError::InvalidEntry);
         }
         Ok(unsafe {
@@ -821,7 +821,7 @@ impl SharedEntry {
     ) -> Result<Vec<u32>, SharedImageError> {
         let (payload, layout) = self.layout()?;
         let code = &payload[layout.code.clone()];
-        if (code.as_ptr() as usize) % align_of::<u32>() != 0 {
+        if !(code.as_ptr() as usize).is_multiple_of(align_of::<u32>()) {
             return Err(SharedImageError::InvalidEntry);
         }
         let words_slice = unsafe {

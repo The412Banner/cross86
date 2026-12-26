@@ -57,10 +57,10 @@ fn relaxed_stores(superblock: &SuperBlock) -> RelaxedStores {
     let block_count = superblock.blocks.len();
     let mut last_relaxed: Vec<Option<usize>> = Vec::with_capacity(block_count);
     let mut reaches_relaxed = vec![false; block_count];
-    for block_index in 0..block_count {
+    for (block_index, reaches) in reaches_relaxed.iter_mut().enumerate() {
         let last = BlockId::from_index(block_index)
             .and_then(|block| last_relaxed_store_in_block(superblock, block));
-        reaches_relaxed[block_index] = last.is_some();
+        *reaches = last.is_some();
         last_relaxed.push(last);
     }
     loop {

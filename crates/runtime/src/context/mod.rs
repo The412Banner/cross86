@@ -795,12 +795,12 @@ mod tests {
 }
 
 const _: () = assert!(
-    GuestContextLayout::SIMD_CACHE_DESCRIPTOR % 8 == 0,
+    GuestContextLayout::SIMD_CACHE_DESCRIPTOR.is_multiple_of(8),
     "SIMD cache publication requires aligned 64-bit and halfword fields"
 );
 
 const _: () = assert!(
-    GuestContextLayout::XMM_BASE % VECTOR_REG_SIZE == 0
-        && GuestContextLayout::YMM_HI_BASE % VECTOR_REG_SIZE == 0,
+    GuestContextLayout::XMM_BASE.is_multiple_of(VECTOR_REG_SIZE)
+        && GuestContextLayout::YMM_HI_BASE.is_multiple_of(VECTOR_REG_SIZE),
     "AArch64 Q-register context loads/stores require 16-byte-aligned SIMD state offsets"
 );

@@ -181,7 +181,7 @@ fn verify_use_counts(superblock: &SuperBlock) -> Result<(), VerifyError> {
         }
     }
     for (value, record) in superblock.values.iter_enumerated() {
-        if u32::from(record.use_count()) != uses[value.index()] {
+        if record.use_count() != uses[value.index()] {
             return Err(VerifyError::BadUseCount(value));
         }
     }

@@ -251,8 +251,7 @@ impl CompiledStatepoint {
                     }
                 };
                 let index = u32::try_from(index).map_err(|_| ())?;
-                let flags = CompiledFlagRef::recipe(index).ok_or(())?;
-                flags
+                CompiledFlagRef::recipe(index).ok_or(())?
             }
         };
         Ok(Self {
@@ -467,7 +466,7 @@ impl RecoveryScalar {
         value: u64,
         ty: Type,
         immediates: &mut Vec<RecoveryImmediate>,
-    ) -> Result<Self, ()> {
+    ) -> Option<Self> {
         let index = match immediates
             .iter()
             .rposition(|&candidate| candidate == RecoveryImmediate { value, ty })
@@ -478,11 +477,11 @@ impl RecoveryScalar {
                 immediates.len() - 1
             }
         };
-        let index = u64::try_from(index).map_err(|_| ())?;
+        let index = u64::try_from(index).ok()?;
         if index > Self::PAYLOAD_MASK {
-            return Err(());
+            return None;
         }
-        Ok(Self(Self::IMMEDIATE | index))
+        Some(Self(Self::IMMEDIATE | index))
     }
 
     pub const fn guest_gpr(index: u8) -> Self {

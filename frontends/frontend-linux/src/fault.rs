@@ -1294,9 +1294,7 @@ fn generated_fault_action(
     if backend_ptr.is_null() {
         return None;
     }
-    let Some(fault_pc) = read_pc_from_ucontext(ucontext) else {
-        return None;
-    };
+    let fault_pc = read_pc_from_ucontext(ucontext)?;
     let action = unsafe {
         // SAFETY: the active backend pointer is published by LinuxHostFaultScope.
         let backend = &*backend_ptr;

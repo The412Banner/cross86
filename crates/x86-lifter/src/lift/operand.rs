@@ -474,7 +474,7 @@ impl LiftCtx<'_, '_> {
                 && displacement != 0
             {
                 let signed_displacement = displacement as i64;
-                if (signed_displacement < -256 || signed_displacement > 4095 * 16)
+                if !(-256..=4095 * 16).contains(&signed_displacement)
                     && is_addsub_immediate(signed_displacement)
                 {
                     let offset = self.block.immediate(self.source, ty, displacement)?;

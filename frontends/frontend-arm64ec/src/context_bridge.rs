@@ -152,10 +152,10 @@ pub(crate) fn read_ymm(context: &Arm64EcContext) -> Option<YmmUpper> {
 }
 
 fn pstate_to_rflags(pstate: u64) -> u64 {
-    ((pstate >> 29) & 1) * CF
-        | ((pstate >> 30) & 1) * ZF
-        | ((pstate >> 31) & 1) * SF
-        | ((pstate >> 28) & 1) * OF
+    (((pstate >> 29) & 1) * CF)
+        | (((pstate >> 30) & 1) * ZF)
+        | (((pstate >> 31) & 1) * SF)
+        | (((pstate >> 28) & 1) * OF)
 }
 
 fn rflags_to_pstate(rflags: u64) -> u64 {

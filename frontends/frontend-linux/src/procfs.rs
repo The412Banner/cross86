@@ -381,11 +381,10 @@ fn push_maps_line(maps: &mut String, min_width: usize, line: MapsLine<'_>) {
         if shared { 's' } else { 'p' },
         file_offset,
     );
-    if let Some(name) = name {
-        if !name.is_empty() {
+    if let Some(name) = name
+        && !name.is_empty() {
             let _ = write!(maps, "{name}");
         }
-    }
     maps.push('\n');
 }
 

@@ -345,9 +345,7 @@ fn query_image(address: u64, single: &[GuestRange; 1]) -> Option<CodeImage> {
 
         let base = mapped_image_base(address)?;
         let allocation = ntdll::allocation_range(usize::try_from(base).ok()?)?;
-        let Some(_scan_guard) = SCAN_GATES[image_scan_gate(base)].try_lock() else {
-            return None;
-        };
+        let _scan_guard = SCAN_GATES[image_scan_gate(base)].try_lock()?;
         {
             let cache = CACHE.read();
             if let Some(entry) = cache.find_entry(address) {
@@ -742,8 +740,8 @@ fn parse_base_relocations(bytes: &[u8], image_size: u32) -> Option<Vec<Relocatio
     let mut sites = Vec::new();
     let mut cursor = 0;
     while cursor < bytes.len() {
-        let page = read_u32(&bytes, cursor)?;
-        let block_size = usize::try_from(read_u32(&bytes, cursor + 4)?).ok()?;
+        let page = read_u32(bytes, cursor)?;
+        let block_size = usize::try_from(read_u32(bytes, cursor + 4)?).ok()?;
         if block_size < 8 || block_size % 2 != 0 {
             return None;
         }
@@ -753,7 +751,7 @@ fn parse_base_relocations(bytes: &[u8], image_size: u32) -> Option<Vec<Relocatio
         }
         let mut entry = cursor + 8;
         while entry < block_end {
-            let encoded = read_u16(&bytes, entry)?;
+            let encoded = read_u16(bytes, entry)?;
             entry += 2;
             let kind = encoded >> 12;
             let offset = u32::from(encoded & 0x0fff);

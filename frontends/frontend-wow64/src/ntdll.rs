@@ -539,7 +539,7 @@ pub fn unix_call_dispatcher() -> Option<UnixCallDispatcher> {
         return None;
     }
     let symbol = unsafe {
-        RtlFindExportedRoutineByName(module, b"__wine_unix_call_dispatcher\0".as_ptr().cast())
+        RtlFindExportedRoutineByName(module, c"__wine_unix_call_dispatcher".as_ptr().cast())
     };
     if symbol.is_null() {
         return None;
@@ -672,7 +672,7 @@ fn unicode_name_eq(name: &UnicodeString, expected: &[u8]) -> bool {
     expected.iter().enumerate().all(|(index, expected)| {
         let actual = unsafe { name.buffer.add(index).read() };
         actual <= u8::MAX as u16
-            && (actual as u8).to_ascii_lowercase() == expected.to_ascii_lowercase()
+            && (actual as u8).eq_ignore_ascii_case(expected)
     })
 }
 

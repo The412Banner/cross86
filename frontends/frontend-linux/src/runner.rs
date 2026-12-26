@@ -610,10 +610,10 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
             return false;
         }
         let signal = pending.trailing_zeros() as i32 + 1;
-        if !self
+        if self
             .process
             .signal_action(signal)
-            .is_some_and(|action| action.flags & libc::SA_RESTART as u64 != 0)
+            .is_none_or(|action| action.flags & libc::SA_RESTART as u64 == 0)
         {
             return false;
         }

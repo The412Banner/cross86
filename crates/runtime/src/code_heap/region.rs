@@ -94,6 +94,7 @@ pub(super) struct Region {
     pub(super) commit_lock: RwLock<()>,
     pub(super) active_slab: AtomicPtr<SplitSlab>,
     pub(super) slab_lock: RwLock<()>,
+    #[allow(clippy::vec_box)]
     pub(super) retired_slabs: RwLock<Vec<Box<SplitSlab>>>,
     pub(super) generation: u64,
     unmap_fn: UnmapFn,

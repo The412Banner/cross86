@@ -48,11 +48,11 @@ pub(super) fn forward(superblock: &mut SuperBlock, pool: &BufferPool) {
         }
     }
 
-    for index in 0..block_count {
+    for (index, &entry_mask) in entry.iter().enumerate() {
         let Some(block) = BlockId::from_index(index) else {
             continue;
         };
-        let mut known = entry[index];
+        let mut known = entry_mask;
         let Some(range) = superblock.block_instruction_range(block) else {
             continue;
         };

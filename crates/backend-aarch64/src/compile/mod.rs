@@ -234,8 +234,8 @@ impl<'ctx> BlockCompiler<'ctx> {
             let lowered_at = read_counter(timed);
             Ok((output, optimized_at, codegen_at, codegen_timing, lowered_at))
         })();
-        if let Ok((output, optimized_at, codegen_at, codegen_timing, lowered_at)) = &result {
-            if tail_key.is_some() || self.observer.is_some() {
+        if let Ok((output, optimized_at, codegen_at, codegen_timing, lowered_at)) = &result
+            && (tail_key.is_some() || self.observer.is_some()) {
                 self.finish_compiled_side_effects(
                     tail_key,
                     request,
@@ -256,7 +256,6 @@ impl<'ctx> BlockCompiler<'ctx> {
                     *lowered_at,
                 );
             }
-        }
         ir.recycle(&buffers.ir);
         recycle_decoded(decoded, buffers);
         result.map(|(output, ..)| output)

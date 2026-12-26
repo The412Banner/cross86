@@ -225,10 +225,7 @@ impl DebuggerLaunch {
 
     pub(crate) fn attach(self) -> Option<DebugSession> {
         let endpoint = self.endpoint?;
-        match DebugSession::listen(endpoint) {
-            Ok(session) => Some(session),
-            Err(_) => None,
-        }
+        DebugSession::listen(endpoint).ok()
     }
 }
 
@@ -1336,7 +1333,7 @@ fn reg_value(guest: &GuestContext, index: usize) -> RegValue {
         32 => RegValue::U32(u32::from(guest.fp_control)),
         33 => RegValue::U32(u32::from(guest.fp_status)),
         34 => RegValue::U32(u32::from(guest.x87_tag_abridged)),
-        35 | 36 | 37 | 38 | 39 => RegValue::U32(0),
+        35..=39 => RegValue::U32(0),
         56 => RegValue::U32(guest.mxcsr),
         57 => RegValue::U64(u64::MAX),
         _ => RegValue::U32(0),
@@ -1533,7 +1530,7 @@ fn parse_le_hex_u64(bytes: &[u8]) -> Option<u64> {
 }
 
 fn parse_hex_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);

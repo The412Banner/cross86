@@ -236,7 +236,7 @@ fn recover_native_leaf_fault(
         return false;
     }
     // The first fault cleared the guard, and the guest has yet to see it.
-    if exception.exception_code as u32 == STATUS_GUARD_PAGE_VIOLATION {
+    if exception.exception_code == STATUS_GUARD_PAGE_VIOLATION {
         let page = exception.exception_information[1] as u64 & !(PAGE_BYTES - 1);
         if let Ok(info) = ntdll::query(page as usize) {
             let _ = ntdll::protect(

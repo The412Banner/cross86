@@ -57,12 +57,11 @@ impl LinuxSyscallDispatcher {
                     detach_signal as usize,
                 )
                 .map(|value| {
-                    if request == crate::abi::PTRACE_DETACH {
-                        if let Some(signal) = synthetic_detach_signal {
+                    if request == crate::abi::PTRACE_DETACH
+                        && let Some(signal) = synthetic_detach_signal {
                             let _ = hostcalls::kill(pid as i32, signal as i32);
                             let _ = hostcalls::kill(pid as i32, libc::SIGCONT);
                         }
-                    }
                     if matches!(
                         request,
                         crate::abi::PTRACE_ATTACH | crate::abi::PTRACE_SEIZE
@@ -214,12 +213,11 @@ impl LinuxSyscallDispatcher {
     }
 
     fn handle_ptrace_getsiginfo(&self, pid: u64, data: u64) -> Result<u64, i32> {
-        if let Some(stop) = snap::read_stop(&self.process, pid) {
-            if matches!(stop.kind, 2 | 3) {
+        if let Some(stop) = snap::read_stop(&self.process, pid)
+            && matches!(stop.kind, 2 | 3) {
                 write_guest_pod(&self.process, data, &stop.siginfo)?;
                 return Ok(0);
             }
-        }
         let mut siginfo = MaybeUninit::<libc::siginfo_t>::zeroed();
         hostcalls::ptrace(
             crate::abi::PTRACE_GETSIGINFO as usize,
@@ -278,8 +276,8 @@ impl LinuxSyscallDispatcher {
             0,
             (&mut eventmsg as *mut u64) as usize,
         )?;
-        if eventmsg != 0 {
-            if let Some(options) = snap::ptrace_options(&self.process, pid) {
+        if eventmsg != 0
+            && let Some(options) = snap::ptrace_options(&self.process, pid) {
                 let _ = hostcalls::ptrace(
                     crate::abi::PTRACE_SETOPTIONS as usize,
                     eventmsg as i32,
@@ -288,7 +286,6 @@ impl LinuxSyscallDispatcher {
                 );
                 snap::set_ptrace_options(&self.process, eventmsg, options);
             }
-        }
         write_guest_pod(&self.process, data, &eventmsg)?;
         Ok(0)
     }

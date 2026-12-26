@@ -769,8 +769,8 @@ impl LinuxSyscallDispatcher {
             writefds.commit(&self.process)?;
             exceptfds.commit(&self.process)?;
         }
-        if let Some(remaining) = timeout {
-            if result.is_ok() || result == Err(abi::EINTR) {
+        if let Some(remaining) = timeout
+            && (result.is_ok() || result == Err(abi::EINTR)) {
                 write_guest_pod(
                     &self.process,
                     timeout_addr,
@@ -780,7 +780,6 @@ impl LinuxSyscallDispatcher {
                     },
                 )?;
             }
-        }
         result
     }
 
@@ -1292,14 +1291,13 @@ impl LinuxSyscallDispatcher {
                     status
                 };
                 let waiter_pid = hostcalls::getpid();
-                if pid > 0 && !snap::is_traced(&self.process, pid as u64) {
-                    if let Some(stashed) = snap::take_wait_status(&self.process, pid as u64) {
+                if pid > 0 && !snap::is_traced(&self.process, pid as u64)
+                    && let Some(stashed) = snap::take_wait_status(&self.process, pid as u64) {
                         unsafe {
                             *status = stashed;
                         }
                         return Ok(pid);
                     }
-                }
                 loop {
                     let waited = hostcalls::wait4(pid, status, options, rusage)?;
                     if waited <= 0 {
@@ -1748,7 +1746,7 @@ impl LinuxSyscallDispatcher {
         thread: &mut LinuxThread,
         guest: &mut GuestContext,
     ) -> Result<signal::SignalRestore, i32> {
-        let result = signal::restore_from_rt_sigreturn(&self.process, thread, guest).map_err(
+        signal::restore_from_rt_sigreturn(&self.process, thread, guest).map_err(
             |err| match err {
                 signal::SignalFrameError::MemoryRead(_)
                 | signal::SignalFrameError::InvalidFrame => ERRNO_EFAULT,
@@ -1757,8 +1755,7 @@ impl LinuxSyscallDispatcher {
                 | signal::SignalFrameError::MissingFault
                 | signal::SignalFrameError::MissingRestorer { .. } => ERRNO_EINVAL,
             },
-        );
-        result
+        )
     }
 
     fn dispatch_kill(
@@ -2793,15 +2790,14 @@ impl LinuxSyscallDispatcher {
         let program = self.read_seccomp_filter(args)?;
         seccomp::validate_program(&program)?;
 
-        if flags & seccomp::FILTER_FLAG_TSYNC != 0 {
-            if let Some(tid) = self.first_seccomp_tsync_mismatch(thread) {
+        if flags & seccomp::FILTER_FLAG_TSYNC != 0
+            && let Some(tid) = self.first_seccomp_tsync_mismatch(thread) {
                 return if flags & seccomp::FILTER_FLAG_TSYNC_ESRCH != 0 {
                     Err(ERRNO_ESRCH)
                 } else {
                     Ok(tid as i32)
                 };
             }
-        }
 
         let installed = thread.seccomp().install_filter(flags, program)?;
         if flags & seccomp::FILTER_FLAG_TSYNC != 0 {

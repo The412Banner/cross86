@@ -120,16 +120,14 @@ impl LinuxThread {
         guest_context: &GuestContext,
         _guest_mode: runtime::frontend::GuestMode,
     ) {
-        if guest_context.segment_base_dirty & SEGMENT_BASE_DIRTY_FS == 0 {
-            if guest_context.fs == 0 {
+        if guest_context.segment_base_dirty & SEGMENT_BASE_DIRTY_FS == 0
+            && guest_context.fs == 0 {
                 self.fs_base = guest_context.fs_base;
             }
-        }
-        if guest_context.segment_base_dirty & SEGMENT_BASE_DIRTY_GS == 0 {
-            if guest_context.gs == 0 {
+        if guest_context.segment_base_dirty & SEGMENT_BASE_DIRTY_GS == 0
+            && guest_context.gs == 0 {
                 self.gs_base = guest_context.gs_base;
             }
-        }
     }
 
     #[must_use]

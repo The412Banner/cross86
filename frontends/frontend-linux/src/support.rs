@@ -39,7 +39,7 @@ pub unsafe extern "C" fn memmove(
 
     if (dest_ptr as usize) < (src_ptr as usize) {
         if same_word_alignment(dest_ptr.cast_const(), src_ptr) {
-            while (dest_ptr as usize) % WORD_BYTES != 0 {
+            while !(dest_ptr as usize).is_multiple_of(WORD_BYTES) {
                 if count == 0 {
                     return dest;
                 }
@@ -71,7 +71,7 @@ pub unsafe extern "C" fn memmove(
         }
     } else {
         if same_word_alignment(dest_ptr.cast_const(), src_ptr) {
-            while (unsafe { dest_ptr.add(count) } as usize) % WORD_BYTES != 0 {
+            while !(unsafe { dest_ptr.add(count) } as usize).is_multiple_of(WORD_BYTES) {
                 if count == 0 {
                     return dest;
                 }

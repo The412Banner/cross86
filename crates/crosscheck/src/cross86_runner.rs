@@ -834,7 +834,7 @@ fn setup_guest_memory(request: &TestRequest) -> Result<GuestMemRegion, Cross86Er
         crate::state::MemoryLayout::ReadWriteThenReadOnly => {
             let readonly_offset = requested_len / 2;
             let readonly_len = size - readonly_offset;
-            if readonly_offset == 0 || (requested_len % 2) != 0 {
+            if readonly_offset == 0 || !requested_len.is_multiple_of(2) {
                 unsafe {
                     libc::munmap(ptr, size);
                 }
@@ -842,7 +842,7 @@ fn setup_guest_memory(request: &TestRequest) -> Result<GuestMemRegion, Cross86Er
                     "ReadWriteThenReadOnly layout requires an even two-half mapping".to_owned(),
                 ));
             }
-            if readonly_offset % host_page_size != 0 {
+            if !readonly_offset.is_multiple_of(host_page_size) {
                 unsafe {
                     libc::munmap(ptr, size);
                 }
@@ -924,7 +924,7 @@ fn execute_program(
     }
 
     let _guard = BackpatchSignalGuard::install(backend, guest as *mut GuestContext)
-        .map_err(|e| Cross86Error::Execute(e.to_string()))?;
+        .map_err(Cross86Error::Execute)?;
     let mut step_budget = match mode {
         Cross86ExecutionMode::Normal => StepBudget::None,
         Cross86ExecutionMode::SingleStep => StepBudget::All,
@@ -968,11 +968,10 @@ fn execute_program(
                 return Err(Cross86Error::Execute(format!("{err:?}")));
             }
         };
-        if use_single_step {
-            if let StepBudget::Prefix(remaining) = &mut step_budget {
+        if use_single_step
+            && let StepBudget::Prefix(remaining) = &mut step_budget {
                 *remaining = remaining.saturating_sub(1);
             }
-        }
 
         let exit_tag = result
             .exit_record

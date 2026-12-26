@@ -141,11 +141,10 @@ impl RemoteRunner {
     }
 
     fn ensure_started(&mut self, guest_mode: GuestMode) -> Result<&mut RemoteHandle, RunError> {
-        if let Some(ref handle) = self.child {
-            if handle.guest_mode != guest_mode {
+        if let Some(ref handle) = self.child
+            && handle.guest_mode != guest_mode {
                 self.reset_child();
             }
-        }
 
         if let Some(ref mut handle) = self.child {
             match handle.process.try_wait() {
@@ -240,8 +239,8 @@ impl ReferenceRunner for RemoteRunner {
                 request.guest_mode
             )));
         }
-        if let Some(mode_probe) = self.probe_for_mode(request.guest_mode) {
-            if !mode_probe
+        if let Some(mode_probe) = self.probe_for_mode(request.guest_mode)
+            && !mode_probe
                 .protocol
                 .is_some_and(probe::HarnessProtocol::supports_required_capabilities)
             {
@@ -256,7 +255,6 @@ impl ReferenceRunner for RemoteRunner {
                     observed,
                 )));
             }
-        }
         let handle = self.ensure_started(request.guest_mode)?;
         let stdin = handle
             .stdin

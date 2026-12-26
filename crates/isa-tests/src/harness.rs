@@ -522,11 +522,10 @@ pub fn run_cases(cases_root: &Path, profiles: &[ProfileSpec]) -> Result<RunSumma
             Err(_) => case_path.to_string_lossy().to_string(),
         };
 
-        if let Some(filter) = case_filter() {
-            if !case_id.contains(&filter) {
+        if let Some(filter) = case_filter()
+            && !case_id.contains(&filter) {
                 continue;
             }
-        }
 
         let text = fs::read_to_string(&case_path)
             .map_err(|err| format!("failed to read {case_id}: {err}"))?;
@@ -1248,14 +1247,13 @@ fn verify_expected_fault(
             ));
         }
     }
-    if let Some(expected_trap) = expect.trap {
-        if fault.trap_number != expected_trap {
+    if let Some(expected_trap) = expect.trap
+        && fault.trap_number != expected_trap {
             return Err(format!(
                 "fault trap mismatch: expected {}, got {}",
                 expected_trap, fault.trap_number
             ));
         }
-    }
     if let Some(expected_si_code) = expect.si_code {
         let actual_si_code = crate::linux_exception::si_code(*fault);
         if actual_si_code != expected_si_code {
@@ -1265,14 +1263,13 @@ fn verify_expected_fault(
             ));
         }
     }
-    if let Some(expected_error_code) = expect.error_code {
-        if fault.error_code != expected_error_code {
+    if let Some(expected_error_code) = expect.error_code
+        && fault.error_code != expected_error_code {
             return Err(format!(
                 "fault error_code mismatch: expected {}, got {}",
                 expected_error_code, fault.error_code
             ));
         }
-    }
     if let Some(expected_addr) = expect.address {
         let actual_addr = exit_record.arg0;
         if actual_addr != expected_addr {
@@ -1605,7 +1602,7 @@ fn build_memory_state(
         };
 
         if let Some(exact_host_base) = exact_host_base {
-            if spec.base as usize % page_size != 0 {
+            if !(spec.base as usize).is_multiple_of(page_size) {
                 return Err(format!(
                     "exact-map region at {:#x} must be page-aligned",
                     spec.base

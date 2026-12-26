@@ -439,10 +439,12 @@ pub(super) const fn is_atomic_pair(pair: [Gpr; 2]) -> bool {
     pair[0].index() & 1 == 0 && pair[1].index() == pair[0].index() + 1
 }
 
+pub(super) type AtomicPairs = [Option<[Gpr; 2]>; 2];
+
 pub(super) fn reserve_aligned_pairs(
     available: RegisterSet<GprClass>,
     count: usize,
-) -> Option<(RegisterSet<GprClass>, [Option<[Gpr; 2]>; 2])> {
+) -> Option<(RegisterSet<GprClass>, AtomicPairs)> {
     let mut scratch = Scratch::new(available);
     let mut pairs = [None; 2];
     for pair in pairs.iter_mut().take(count) {

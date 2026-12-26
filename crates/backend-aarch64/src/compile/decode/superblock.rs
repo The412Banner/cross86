@@ -1518,7 +1518,6 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
                     }) => {
                         let decode_rip = next.decode_rip;
                         let range_end = next.range.end;
-                        drop(decoder);
                         if let Err(error) = self.block_decoder.fill_window(
                             window,
                             &mut window_len,
@@ -1574,7 +1573,7 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
                     self.primary_range = self.block_decoder.cached_range();
                 }
                 self.min_non_legacy_ip = self.min_non_legacy_ip.min(block_min_non_legacy_ip);
-                self.instruction_count += block.instructions(&self.instructions).len();
+                self.instruction_count += block.instructions(self.instructions).len();
                 self.blocks.insert(insert_idx, block);
                 if self.blocks[insert_idx].stop() == DecodeStop::Budget {
                     self.cut_at_budget = true;
@@ -1608,7 +1607,7 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
         );
         if self.request.code_validation == CodeValidation::None {
             for block in &self.blocks {
-                let Some(last) = block.instructions(&self.instructions).last() else {
+                let Some(last) = block.instructions(self.instructions).last() else {
                     continue;
                 };
                 if last.flow_control() != FlowControl::ConditionalBranch {
@@ -1678,7 +1677,7 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
         if !self.blocks[index].contains(guest_rip) {
             return false;
         }
-        match self.blocks[index].split(&self.instructions, guest_rip) {
+        match self.blocks[index].split(self.instructions, guest_rip) {
             Some(block) => self.blocks.insert(insert_idx, block),
             None => self.reject(guest_rip),
         }
@@ -1695,7 +1694,7 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
     ) {
         let block = &self.blocks[index];
         let last = block
-            .instructions(&self.instructions)
+            .instructions(self.instructions)
             .last()
             .cloned()
             .unwrap_or_else(|| unreachable!("decoded blocks are non-empty"));
@@ -1724,7 +1723,7 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
                     self.add_successor(next_ip, target);
                 }
                 FlowControl::UnconditionalBranch if is_near_branch(last.op0_kind()) => {
-                    let source_instructions = block.instructions(&self.instructions).len();
+                    let source_instructions = block.instructions(self.instructions).len();
                     self.add_direct_successor(
                         next_ip,
                         last.near_branch_target(),

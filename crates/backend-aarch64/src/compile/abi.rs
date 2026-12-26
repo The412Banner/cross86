@@ -75,7 +75,7 @@ const MAX_INLINE_PATCH_WORDS: usize = 32;
 // The tagged patch pointer precedes three miss instructions and the 12-byte record.
 
 const _: () = assert!(CALLRET_STACK_ENTRY_SIZE == 16);
-const _: () = assert!(GuestContextLayout::RET_CACHE_PTR % 8 == 0);
+const _: () = assert!(GuestContextLayout::RET_CACHE_PTR.is_multiple_of(8));
 const _: () = assert!(GuestContextLayout::RET_CACHE_MASK == GuestContextLayout::RET_CACHE_PTR + 8);
 const _: () = assert!(GuestContextLayout::RET_CACHE_PTR / 8 < 64);
 const _: () = assert!(GuestContextLayout::GPR_BASE / 8 + 14 < 64);

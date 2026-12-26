@@ -29,7 +29,7 @@ pub fn check(case: &GeneratedCase, response: &TestResponse) -> Vec<InvariantViol
     if (requested_len == 0 && observed_len != 0)
         || observed_len > MAX_MEM_BYTES
         || (requested_len != 0
-            && (observed_len < requested_len || observed_len % MEM_PAGE_SIZE != 0))
+            && (observed_len < requested_len || !observed_len.is_multiple_of(MEM_PAGE_SIZE)))
     {
         violations.push(InvariantViolation::MemObserveLen {
             requested_len: case.request.mem_len,

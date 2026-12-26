@@ -284,15 +284,19 @@ mod imp {
     }
 
     fn read_fault_address(info: *mut libc::siginfo_t) -> u64 {
-        (!info.is_null())
-            .then(|| unsafe { (*info).si_addr() as u64 })
-            .unwrap_or(0)
+        if !info.is_null() {
+            unsafe { (*info).si_addr() as u64 }
+        } else {
+            0
+        }
     }
 
     fn read_fault_code(info: *mut libc::siginfo_t) -> i32 {
-        (!info.is_null())
-            .then(|| unsafe { (*info).si_code })
-            .unwrap_or(0)
+        if !info.is_null() {
+            unsafe { (*info).si_code }
+        } else {
+            0
+        }
     }
 
     fn forward_unhandled_signal(signum: libc::c_int) -> ! {

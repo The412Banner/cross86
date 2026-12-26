@@ -804,7 +804,7 @@ fn record_slow_entry(target: u64, rsp: u64) {
             .dispatch_slow_function_entries
             .fetch_add(1, Ordering::Relaxed);
     }
-    if count % 4096 == 0 {
+    if count.is_multiple_of(4096) {
         let mut stack_bytes = [0_u8; 8];
         let stack_top = if crate::memory::read_process_memory(rsp, &mut stack_bytes).is_ok() {
             u64::from_le_bytes(stack_bytes)

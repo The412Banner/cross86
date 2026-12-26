@@ -89,6 +89,7 @@ pub(crate) struct PublishedImageArchive {
     pub(crate) len: u64,
 }
 
+#[cfg(not(windows))]
 #[derive(Clone, Debug)]
 pub(crate) struct PublishedImageLog {
     pub(crate) path: PathBuf,
@@ -223,6 +224,7 @@ impl ArtifactStore {
         path.is_file().then_some(generation)
     }
 
+    #[cfg(not(windows))]
     pub(crate) fn publish_image_log(
         &self,
         namespace: Digest,
@@ -611,42 +613,35 @@ impl StoreIndex {
     }
 }
 
+#[cfg(unix)]
 fn open_locked_image_log_rw(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
     for _ in 0..4 {
         let mut options = OpenOptions::new();
-        options.create(true).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
+        options.create(true).read(true).write(true).mode(0o600);
         let file = options.open(path)?;
         file.lock()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let fd_meta = file.metadata()?;
-            if let Ok(path_meta) = fs::metadata(path)
-                && fd_meta.dev() == path_meta.dev()
-                && fd_meta.ino() == path_meta.ino()
-            {
-                return Ok(file);
-            }
-            drop(file);
-            continue;
-        }
-        #[cfg(not(unix))]
+        let fd_meta = file.metadata()?;
+        if let Ok(path_meta) = fs::metadata(path)
+            && fd_meta.dev() == path_meta.dev()
+            && fd_meta.ino() == path_meta.ino()
         {
             return Ok(file);
         }
+        drop(file);
     }
     let mut options = OpenOptions::new();
-    options.create(true).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
+    options.create(true).read(true).write(true).mode(0o600);
+    let file = options.open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_locked_image_log_rw(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
     let file = options.open(path)?;
     file.lock()?;
     Ok(file)

@@ -368,7 +368,7 @@ impl GuestStat64X86 {
             pad0: [0; 4],
             old_st_ino: stat.st_ino as u32,
             st_mode: stat.st_mode,
-            st_nlink: stat.st_nlink as u32,
+            st_nlink: stat.st_nlink,
             st_uid: stat.st_uid,
             st_gid: stat.st_gid,
             st_rdev: stat.st_rdev,
@@ -2579,7 +2579,7 @@ impl LinuxSyscallDispatcher {
         thread: &mut LinuxThread,
         guest: &mut GuestContext,
     ) -> Result<signal::SignalRestore, i32> {
-        let result = signal::restore_from_sigreturn32(&self.process, thread, guest).map_err(
+        signal::restore_from_sigreturn32(&self.process, thread, guest).map_err(
             |err| match err {
                 signal::SignalFrameError::MemoryRead(_)
                 | signal::SignalFrameError::InvalidFrame => ERRNO_EFAULT,
@@ -2588,8 +2588,7 @@ impl LinuxSyscallDispatcher {
                 | signal::SignalFrameError::MissingFault
                 | signal::SignalFrameError::MissingRestorer { .. } => ERRNO_EINVAL,
             },
-        );
-        result
+        )
     }
 
     fn handle_time32(&self, guest_addr: u64) -> Result<i32, i32> {
@@ -3097,8 +3096,8 @@ impl LinuxSyscallDispatcher {
                 self.write_pselect_fdset(exceptfds_addr, buffer, guest_fdset_len)?;
             }
         }
-        if let Some(remaining) = timeout {
-            if result.is_ok() || result == Err(abi::EINTR) {
+        if let Some(remaining) = timeout
+            && (result.is_ok() || result == Err(abi::EINTR)) {
                 write_guest_pod(
                     &self.process,
                     timeout_addr,
@@ -3108,7 +3107,6 @@ impl LinuxSyscallDispatcher {
                     },
                 )?;
             }
-        }
         result
     }
 
@@ -3278,7 +3276,7 @@ const fn clamp_i64_to_i32(value: i64) -> i32 {
 }
 
 const fn host_long_to_i386(value: c_long) -> i32 {
-    clamp_i64_to_i32(value as i64)
+    clamp_i64_to_i32(value)
 }
 
 const _: () = assert!(core::mem::size_of::<GuestMmapArgs32>() == 24);

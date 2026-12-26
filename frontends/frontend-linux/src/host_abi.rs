@@ -340,7 +340,7 @@ impl Default for SignalContextReserved {
 }
 
 #[repr(C, align(16))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct mcontext_t {
     pub fault_address: u64,
     pub regs: [u64; 31],
@@ -348,19 +348,6 @@ pub struct mcontext_t {
     pub pc: u64,
     pub pstate: u64,
     _reserved: SignalContextReserved,
-}
-
-impl Default for mcontext_t {
-    fn default() -> Self {
-        Self {
-            fault_address: 0,
-            regs: [0; 31],
-            sp: 0,
-            pc: 0,
-            pstate: 0,
-            _reserved: SignalContextReserved::default(),
-        }
-    }
 }
 
 pub const MCONTEXT_RESERVED_OFFSET: usize = core::mem::offset_of!(mcontext_t, _reserved);

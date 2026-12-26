@@ -641,10 +641,10 @@ fn parse_pe32_volatile_tables(
     access_bytes: &[u8],
     range_bytes: &[u8],
 ) -> Option<(Box<[u64]>, Vec<AddressRange>)> {
-    if access_bytes.len() % 4 != 0
+    if !access_bytes.len().is_multiple_of(4)
         || access_bytes.len() > MAX_METADATA_TABLE_BYTES
         || range_bytes.is_empty()
-        || range_bytes.len() % 8 != 0
+        || !range_bytes.len().is_multiple_of(8)
         || range_bytes.len() > MAX_METADATA_TABLE_BYTES
     {
         return None;
@@ -795,10 +795,10 @@ fn parse_pe32_volatile(
     let ranges_size = u32_at(&header, 20) as usize;
     if header_size < VOLATILE_METADATA_HEADER_SIZE
         || version == 0
-        || access_size % 4 != 0
+        || !access_size.is_multiple_of(4)
         || access_size > MAX_METADATA_TABLE_BYTES
         || ranges_size == 0
-        || ranges_size % 8 != 0
+        || !ranges_size.is_multiple_of(8)
         || ranges_size > MAX_METADATA_TABLE_BYTES
     {
         return None;

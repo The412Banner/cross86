@@ -370,9 +370,7 @@ pub(crate) fn open_named_pipe(path: &[u16]) -> Option<NamedPipe> {
 pub(crate) fn spawn_process(path: &[u16]) -> Option<OwnedHandle> {
     const PROCESS_PARAMS_CURRENT_FORM: u32 = 1;
 
-    let Some(path) = nt_path(path) else {
-        return None;
-    };
+    let path = nt_path(path)?;
     let image = make_unicode_string(&path)?;
     let mut parameters = ptr::null_mut();
     let status = unsafe {
@@ -996,7 +994,7 @@ pub(crate) fn module_path_for_address(address: *const c_void) -> Option<Vec<u16>
 }
 
 fn unicode_string(value: &UnicodeString) -> Option<Vec<u16>> {
-    if value.buffer.is_null() || value.length % size_of::<u16>() as u16 != 0 {
+    if value.buffer.is_null() || !value.length.is_multiple_of(size_of::<u16>() as u16) {
         return None;
     }
     let length = usize::from(value.length) / size_of::<u16>();

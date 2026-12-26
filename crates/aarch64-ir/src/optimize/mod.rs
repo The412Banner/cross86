@@ -288,7 +288,7 @@ fn is_cheap_mul_immediate(value: u64, is_64: bool) -> bool {
     } else {
         i64::from(value as i32)
     };
-    if matches!(signed, -1 | 0 | 1) {
+    if matches!(signed, -1..=1) {
         return true;
     }
     let abs = signed.unsigned_abs();

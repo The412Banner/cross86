@@ -971,7 +971,6 @@ pub fn quotactl(
     addr: *mut c_void,
 ) -> Result<u64, i32> {
     unsafe { rawsys_linux::syscall!(rawsys_linux::Sysno::quotactl, cmd, special, id, addr) }
-        .map(|value| value as u64)
         .map_err(rawsys_errno)
 }
 

@@ -31,6 +31,7 @@ const RET_CACHE_ZERO_MISS_TAG: u64 = u64::MAX;
 pub struct ReturnTargetCache {
     active: AtomicPtr<CacheTable>,
     growth: SpinMutex<()>,
+    #[allow(clippy::vec_box)]
     retired: SpinMutex<Vec<Box<CacheTable>>>,
     sampled_misses: AtomicU32,
     sampled_conflicts: AtomicU32,

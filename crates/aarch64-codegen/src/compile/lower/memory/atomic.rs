@@ -435,7 +435,7 @@ impl LowerCtx<'_, '_, '_> {
         base: Gpr,
         temporary_base: bool,
         count: usize,
-    ) -> Result<(Gpr, [Option<[Gpr; 2]>; 2]), CompileError> {
+    ) -> Result<(Gpr, AtomicPairs), CompileError> {
         let available = self.scratch.checkpoint();
         if let Some((remaining, pairs)) = reserve_aligned_pairs(available, count) {
             self.scratch.restore(remaining);

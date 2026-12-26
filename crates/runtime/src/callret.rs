@@ -265,7 +265,7 @@ impl CallRetStack {
         let next = ptr.checked_add(CALLRET_STACK_ENTRY_SIZE as u64)?;
         if ptr < layout.base
             || next > layout.end
-            || (ptr - layout.base) % CALLRET_STACK_ENTRY_SIZE as u64 != 0
+            || !(ptr - layout.base).is_multiple_of(CALLRET_STACK_ENTRY_SIZE as u64)
         {
             return None;
         }

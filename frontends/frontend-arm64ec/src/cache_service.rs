@@ -690,11 +690,10 @@ fn shared_entry(
                     if owner_writer == SharedWriter::default() {
                         break;
                     }
-                    if attempt == 0 && !ntdll::cache_writer_is_alive(owner_writer) {
-                        if unsafe { owner.image.reclaim_writer(shared_key, owner_writer) } {
+                    if attempt == 0 && !ntdll::cache_writer_is_alive(owner_writer)
+                        && unsafe { owner.image.reclaim_writer(shared_key, owner_writer) } {
                             continue;
                         }
-                    }
                     busy = true;
                     break;
                 }
@@ -867,11 +866,11 @@ fn publish_queued(
     namespace: Digest,
     batch: Vec<QueuedArtifact>,
 ) {
-    if !clients.contains_key(&namespace) {
+    if let alloc::collections::btree_map::Entry::Vacant(entry) = clients.entry(namespace) {
         let Some(client) = connector.connect_client(namespace) else {
             return;
         };
-        clients.insert(namespace, client);
+        entry.insert(client);
     }
     let artifacts = batch
         .into_iter()

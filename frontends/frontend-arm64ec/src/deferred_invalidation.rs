@@ -380,8 +380,8 @@ impl PendingInvalidations {
             let mut index = 0;
             while index < events.len() {
                 let position = events[index].position;
-                if previous < position {
-                    if let Some(kind) = active.kind() {
+                if previous < position
+                    && let Some(kind) = active.kind() {
                         if let Some(last) = merged.last_mut()
                             && last.end == previous
                             && last.kind == kind
@@ -395,7 +395,6 @@ impl PendingInvalidations {
                             });
                         }
                     }
-                }
                 while index < events.len() && events[index].position == position {
                     active.update(events[index]);
                     index += 1;

@@ -630,8 +630,7 @@ fn emit_block_instructions<B: StateBindings>(
                 instruction.opcode(),
                 Opcode::Pop | Opcode::Push | Opcode::StoreMem
             ) || !emitter.has_effective_moves_before(next_position))
-        {
-            if (match instruction.opcode() {
+            && (match instruction.opcode() {
                 Opcode::Pop => memory::pop_pair(
                     emitter,
                     (position, inst, instruction),
@@ -666,7 +665,6 @@ fn emit_block_instructions<B: StateBindings>(
                 idx += skipped + 1;
                 continue;
             }
-        }
         if nzcv.is_none()
             && instruction
                 .properties()

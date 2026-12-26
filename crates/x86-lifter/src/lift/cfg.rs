@@ -41,8 +41,7 @@ impl<'a> Cfg<'a> {
             software_interrupt_abi,
             flows: Vec::with_capacity(blocks.len()),
         };
-        for block_index in 0..blocks.len() {
-            let block = blocks[block_index];
+        for (block_index, &block) in blocks.iter().enumerate() {
             let block_flow = flow(block, block_index, &cfg)?;
             cfg.flows.push(block_flow);
         }

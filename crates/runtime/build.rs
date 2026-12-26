@@ -53,20 +53,20 @@ fn main() {
 
     let target = std::env::var("TARGET").unwrap_or_default();
     if target.contains("apple-darwin") {
-        if let Ok(output) = Command::new("xcrun").args(["--find", "ar"]).output() {
-            if output.status.success() {
-                let ar = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-                if !ar.is_empty() {
-                    build.archiver(ar);
-                }
+        if let Ok(output) = Command::new("xcrun").args(["--find", "ar"]).output()
+            && output.status.success()
+        {
+            let ar = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if !ar.is_empty() {
+                build.archiver(ar);
             }
         }
-        if let Ok(output) = Command::new("xcrun").args(["--find", "ranlib"]).output() {
-            if output.status.success() {
-                let ranlib = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-                if !ranlib.is_empty() {
-                    build.ranlib(ranlib);
-                }
+        if let Ok(output) = Command::new("xcrun").args(["--find", "ranlib"]).output()
+            && output.status.success()
+        {
+            let ranlib = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if !ranlib.is_empty() {
+                build.ranlib(ranlib);
             }
         }
     }

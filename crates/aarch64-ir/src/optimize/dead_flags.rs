@@ -691,13 +691,11 @@ fn rewrite_narrow_zero_compare(
     }
     if let Some((and_lhs, and_rhs)) =
         match_single_use_narrow_and_imm(superblock, range, index, lhs, size.bits(), 1)
+        && superblock.replace_operand(inst, 0, and_lhs)
+        && superblock.replace_operand(inst, 1, and_rhs)
     {
-        if superblock.replace_operand(inst, 0, and_lhs)
-            && superblock.replace_operand(inst, 1, and_rhs)
-        {
-            superblock.instructions[inst].replace_opcode(Opcode::TestZ, instruction.aux());
-            return;
-        }
+        superblock.instructions[inst].replace_opcode(Opcode::TestZ, instruction.aux());
+        return;
     }
     if !superblock.replace_operand(inst, 1, lhs) {
         return;

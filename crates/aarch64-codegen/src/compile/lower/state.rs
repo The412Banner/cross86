@@ -993,7 +993,7 @@ fn write_gpr_register(
 }
 
 fn simd_stp_offset_ok(byte_offset: u32) -> bool {
-    byte_offset % 16 == 0 && byte_offset / 16 <= 63
+    byte_offset.is_multiple_of(16) && byte_offset / 16 <= 63
 }
 
 fn emit_vector_store_run(
@@ -1220,7 +1220,7 @@ fn state_offset(offset: StateOffset, ty: Type) -> Result<i64, CompileError> {
         scalar_state_bytes(ty)?
     };
     let offset_value = offset.get();
-    if offset_value % bytes == 0 && offset_value / bytes <= 4_095 {
+    if offset_value.is_multiple_of(bytes) && offset_value / bytes <= 4_095 {
         Ok(i64::from(offset_value))
     } else {
         Err(CompileError::StateOffsetOutOfRange { offset, ty })

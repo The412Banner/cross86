@@ -332,8 +332,7 @@ impl ExpressionCache {
             let first = ir.block(block)?.first_inst as usize;
             let instructions = ir.instructions.as_slice();
             let values = ir.values.as_slice();
-            for position in first..instructions.len() {
-                let instruction = &instructions[position];
+            for instruction in &instructions[first..] {
                 if instruction.result_count() != 1 {
                     continue;
                 }

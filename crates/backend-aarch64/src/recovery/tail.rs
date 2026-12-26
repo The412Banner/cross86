@@ -433,7 +433,7 @@ impl RecoveryTail {
         Some(CompiledSourceMapEntry::new(cur_word, cur_guest))
     }
 
-    pub(crate) fn to_owned_source_map(&self) -> CompiledSourceMap {
+    pub(crate) fn to_owned_source_map(self) -> CompiledSourceMap {
         let Some((mode, first_word, first_guest)) = self.source_map_first() else {
             return CompiledSourceMap::default();
         };

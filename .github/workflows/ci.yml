@@ -67,10 +67,13 @@ jobs:
           -p runtime
           -p x86-lifter
           -p aarch64-ir
+          -p aarch64-ir-macros
           -p aarch64-codegen
           -p backend-aarch64
           -p code-cache
-          --lib
+          -p code-cache-client
+          --lib -- -D warnings &&
+          cargo clippy --no-deps -p code-cache --bins -- -D warnings
 
   arm64-tests:
     runs-on: ubuntu-24.04-arm
@@ -78,6 +81,8 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
 
@@ -88,8 +93,11 @@ jobs:
             sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends nasm
           fi
 
-      - name: Check Linux frontend
-        run: cargo check -p frontend-linux --lib --tests
+      - name: Check Linux frontend and ARM64 crates
+        run: >
+          cargo check -p frontend-linux --lib --tests &&
+          cargo clippy --no-deps -p frontend-linux --lib --bin loader-linux -- -D warnings &&
+          cargo clippy --no-deps -p isa-tests -p crosscheck --lib -- -D warnings
 
       - name: Run Linux guest tests
         run: |
@@ -127,6 +135,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
+          components: clippy
           targets: arm64ec-pc-windows-msvc,aarch64-pc-windows-msvc,aarch64-pc-windows-gnullvm
 
       - uses: Swatinem/rust-cache@v2
@@ -170,6 +179,9 @@ jobs:
           export ARFLAGS_aarch64_pc_windows_msvc="/machine:arm64"
           cargo check -p frontend-arm64ec --target arm64ec-pc-windows-msvc --lib --tests
           cargo check -p frontend-wow64 --target aarch64-pc-windows-msvc --lib --tests
+          cargo clippy --no-deps -p frontend-arm64ec --target arm64ec-pc-windows-msvc --lib -- -D warnings
+          cargo clippy --no-deps -p frontend-wow64 --target aarch64-pc-windows-msvc --lib -- -D warnings
+          cargo clippy --no-deps -p code-cache --target aarch64-pc-windows-gnullvm --lib --bin cross86-cache-service -- -D warnings
 
       - name: Build and package WinEmu archive
         env:
