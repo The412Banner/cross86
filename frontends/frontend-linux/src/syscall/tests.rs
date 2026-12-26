@@ -223,6 +223,79 @@ fn read_guest_c_string_handles_strings_at_region_end() {
 }
 
 #[test]
+fn arch_prctl_controls_cpuid_on_both_x86_abis() {
+    for (mode, number, code_reg, arg_reg) in [
+        (GuestMode::X86_64, 158, Gpr::Rdi, Gpr::Rsi),
+        (GuestMode::X86, 384, Gpr::Rbx, Gpr::Rcx),
+    ] {
+        let process = LinuxProcess::new(mode);
+        let mut thread = process.new_thread();
+        let dispatcher = LinuxSyscallDispatcher::new(process);
+        let mut guest = GuestContext::default();
+        let mut arch_prctl = |code, arg| {
+            guest.gpr[Gpr::Rax.index()] = number;
+            guest.gpr[code_reg.index()] = code;
+            guest.gpr[arg_reg.index()] = arg;
+            assert_eq!(
+                dispatcher.dispatch(mode, &mut thread, &mut guest),
+                LinuxSyscallOutcome::Continue
+            );
+            guest.gpr[Gpr::Rax.index()]
+        };
+
+        assert_eq!(arch_prctl(ARCH_GET_CPUID, u64::MAX), 1);
+        for enable in [1, 42] {
+            assert_eq!(arch_prctl(ARCH_SET_CPUID, 0), 0);
+            assert_eq!(arch_prctl(ARCH_GET_CPUID, u64::MAX), 0);
+            assert_eq!(arch_prctl(ARCH_SET_CPUID, enable), 0);
+            assert_eq!(arch_prctl(ARCH_GET_CPUID, 0), 1);
+        }
+    }
+}
+
+#[test]
+fn x86_arch_prctl_rejects_segment_base_operations() {
+    for mode in [GuestMode::X86, GuestMode::X86_64] {
+        let process = LinuxProcess::new(mode);
+        let mut thread = process.new_thread();
+        let dispatcher = LinuxSyscallDispatcher::new(process);
+        let mut guest = GuestContext::default();
+        for code in [ARCH_SET_FS, ARCH_SET_GS, ARCH_GET_FS, ARCH_GET_GS] {
+            guest.gpr[Gpr::Rax.index()] = X86Sysno::arch_prctl.nr();
+            guest.gpr[Gpr::Rbx.index()] = code;
+            guest.gpr[Gpr::Rcx.index()] = 0x1234;
+            assert_eq!(
+                dispatcher.dispatch_x86(&mut thread, &mut guest),
+                LinuxSyscallOutcome::Continue
+            );
+            assert_eq!(guest.gpr[Gpr::Rax.index()] as i32, -ERRNO_EINVAL);
+        }
+    }
+}
+
+#[test]
+fn clone_for_guest_clone_inherits_cpuid_faulting() {
+    let mut parent = LinuxThread::new();
+    parent.set_cpuid_faulting(true);
+    let flags = LinuxCloneFlags::VM | LinuxCloneFlags::SIGHAND | LinuxCloneFlags::THREAD;
+    let clone = LinuxCloneRequest::from_clone_syscall(
+        flags.bits(),
+        0,
+        0,
+        0,
+        0,
+        LinuxCloneTlsMode::FsBase,
+        0,
+    );
+    for request in [LinuxCloneRequest::from_fork(0), clone] {
+        let mut child = parent.clone_for_guest_clone(&request);
+        assert!(child.cpuid_faulting());
+        child.set_cpuid_faulting(false);
+        assert!(parent.cpuid_faulting());
+    }
+}
+
+#[test]
 fn arch_prctl_sets_and_gets_fs_base() {
     let process = LinuxProcess::with_default_address_space(GuestMode::X86_64)
         .unwrap_or_else(|err| panic!("process creation failed: {err}"));

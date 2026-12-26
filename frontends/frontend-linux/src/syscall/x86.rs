@@ -1326,6 +1326,12 @@ impl LinuxSyscallDispatcher {
                     args.ebp as u32
                 )
             ),
+            X86Sysno::arch_prctl => dispatch_x86_result!(
+                thread,
+                guest,
+                syscall,
+                self.handle_arch_prctl(GuestMode::X86, thread, guest, args.ebx, args.ecx)
+            ),
             X86Sysno::set_thread_area => {
                 dispatch_x86_result!(
                     thread,

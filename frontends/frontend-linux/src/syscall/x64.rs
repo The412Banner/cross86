@@ -693,7 +693,7 @@ impl LinuxSyscallDispatcher {
             removexattrat => result => Err::<u64, _>(ERRNO_ENOSYS),
 
             // --- thread / arch ---
-            arch_prctl => result => self.handle_arch_prctl(thread, guest, args.rdi, args.rsi),
+            arch_prctl => result => self.handle_arch_prctl(GuestMode::X86_64, thread, guest, args.rdi, args.rsi),
             modify_ldt => result => self.handle_modify_ldt(thread, args.rdi, args.rsi, args.rdx),
             prctl => result => self.handle_prctl(thread, args.rdi_i32(), args.rsi, args.rdx, args.r10, args.r8),
             seccomp => result => self.handle_seccomp(thread, args.rdi as u32, args.rsi as u32, args.rdx),

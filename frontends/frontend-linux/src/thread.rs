@@ -34,6 +34,7 @@ pub struct LinuxThread {
     identity: LinuxThreadIdentity,
     fs_base: u64,
     gs_base: u64,
+    cpuid_faulting: bool,
     child_tid_on_start: Option<u64>,
     clear_child_tid: Option<u64>,
     robust_list_head: Option<u64>,
@@ -96,6 +97,15 @@ impl LinuxThread {
 
     pub fn set_gs_base(&mut self, gs_base: u64) {
         self.gs_base = gs_base;
+    }
+
+    #[must_use]
+    pub fn cpuid_faulting(&self) -> bool {
+        self.cpuid_faulting
+    }
+
+    pub fn set_cpuid_faulting(&mut self, faulting: bool) {
+        self.cpuid_faulting = faulting;
     }
 
     pub fn sync_segment_bases_from_guest(&mut self, guest_context: &GuestContext) {

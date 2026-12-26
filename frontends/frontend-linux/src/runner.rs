@@ -795,6 +795,14 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                 )));
             }
             match exit_tag {
+                ExitTag::Cpuid if self.thread().cpuid_faulting() => {
+                    guest_context.rip = execution.exit_record.rip;
+                    execution.exit_record =
+                        ExitRecord::with_tag_rip(ExitTag::Trap, execution.exit_record.rip);
+                    execution.synchronous_fault =
+                        Some(SynchronousFault::exception_with_code(TrapVector::Gp, 0));
+                    return Ok(LinuxRunState::Fault(execution));
+                }
                 ExitTag::Cpuid => {
                     unsafe {
                         // SAFETY: the runner owns the context and installs the
@@ -1498,6 +1506,112 @@ mod tests {
             );
             assert!(!runner.thread_engine.code_write_retry_pending());
         }
+    }
+
+    #[test]
+    fn arch_prctl_controls_translated_cpuid() {
+        let process = LinuxProcess::new(GuestMode::X86_64);
+        let page = process.host_page_size();
+        let syscall_rip = process
+            .map_anonymous(
+                None,
+                page * 2,
+                MappingPerms::READ | MappingPerms::WRITE | MappingPerms::EXEC,
+                None,
+            )
+            .unwrap_or_else(|err| panic!("map guest memory: {err}"));
+        let cpuid_rip = syscall_rip + 2;
+        process
+            .write_memory(syscall_rip, &[0x0f, 0x05, 0x0f, 0xa2, 0xcc])
+            .unwrap_or_else(|err| panic!("write guest code: {err}"));
+        process.set_signal_action(
+            abi::SIGSEGV,
+            abi::GuestSigAction {
+                handler: syscall_rip,
+                flags: libc::SA_SIGINFO as u64,
+                restorer: cpuid_rip + 2,
+                ..Default::default()
+            },
+        );
+        let runtime = test_runtime(process.clone());
+        let mut runner = runtime.new_runner();
+        let set_cpuid = |runner: &mut LinuxProcessRunner<'_, LinuxBackend>, arg| {
+            let mut guest = GuestContext::default();
+            guest.gpr[Gpr::Rax.index()] = X64Sysno::arch_prctl.nr();
+            guest.gpr[Gpr::Rdi.index()] = 0x1012;
+            guest.gpr[Gpr::Rsi.index()] = arg;
+            guest.rip = syscall_rip;
+            let state = runner
+                .run_debug_single_step(&mut guest)
+                .unwrap_or_else(|err| panic!("arch_prctl: {err:?}"));
+            assert!(matches!(state, LinuxRunState::Stopped(_)));
+            assert_eq!(guest.rip, cpuid_rip);
+            assert_eq!(guest.gpr[Gpr::Rax.index()], 0);
+        };
+        let check_enabled = |runner: &mut LinuxProcessRunner<'_, LinuxBackend>| {
+            let mut guest = GuestContext::default();
+            guest.gpr[Gpr::Rax.index()] = 0;
+            guest.rip = cpuid_rip;
+            let state = runner
+                .run_debug_single_step(&mut guest)
+                .unwrap_or_else(|err| panic!("cpuid: {err:?}"));
+            assert!(matches!(state, LinuxRunState::Stopped(_)));
+            assert_eq!(guest.rip, cpuid_rip + 2);
+            let leaf = runtime.cpuid_table().run(0, 0);
+            assert_eq!(guest.gpr[Gpr::Rax.index()], u64::from(leaf.eax));
+            assert_eq!(guest.gpr[Gpr::Rbx.index()], u64::from(leaf.ebx));
+            assert_eq!(guest.gpr[Gpr::Rcx.index()], u64::from(leaf.ecx));
+            assert_eq!(guest.gpr[Gpr::Rdx.index()], u64::from(leaf.edx));
+        };
+
+        check_enabled(&mut runner);
+        set_cpuid(&mut runner, 0);
+        let mut guest = GuestContext::default();
+        guest.gpr[Gpr::Rax.index()] = 0xaaaa_aaaa_0000_0001;
+        guest.gpr[Gpr::Rbx.index()] = 0xbbbb_bbbb_0000_0002;
+        guest.gpr[Gpr::Rcx.index()] = 0xcccc_cccc_0000_0003;
+        guest.gpr[Gpr::Rdx.index()] = 0xdddd_dddd_0000_0004;
+        guest.gpr[Gpr::Rsp.index()] = syscall_rip + page * 2;
+        guest.rip = cpuid_rip;
+        let before = guest.gpr;
+        for (flags, debug) in [(0, false), (RFLAGS_TF, false), (0, true)] {
+            guest.set_rflags(0x202 | flags);
+            let state = runner
+                .run_until_event_inner(&mut guest, debug)
+                .unwrap_or_else(|err| panic!("faulting cpuid: {err:?}"));
+            let LinuxRunState::Fault(result) = state else {
+                panic!("expected #GP, got {state:?}");
+            };
+            assert_eq!(guest.rip, cpuid_rip);
+            assert_eq!(guest.gpr, before);
+            assert_eq!(
+                result.exit_record,
+                ExitRecord::with_tag_rip(ExitTag::Trap, cpuid_rip)
+            );
+            assert_eq!(
+                result.synchronous_fault,
+                Some(SynchronousFault::exception_with_code(TrapVector::Gp, 0))
+            );
+
+            let delivery =
+                signal::deliver_fault(&process, runner.thread_mut(), &mut guest, &result)
+                    .unwrap_or_else(|err| panic!("deliver cpuid fault: {err}"));
+            assert_eq!(delivery, signal::FaultDelivery::Delivered);
+            let mut siginfo = [0_u8; 24];
+            process
+                .read_memory(guest.gpr[Gpr::Rsi.index()], &mut siginfo)
+                .unwrap_or_else(|err| panic!("read siginfo: {err:?}"));
+            assert_eq!(siginfo[0..4], abi::SIGSEGV.to_le_bytes());
+            assert_eq!(siginfo[8..12], 0x80_u32.to_le_bytes());
+            assert_eq!(siginfo[16..24], 0_u64.to_le_bytes());
+            guest.gpr[Gpr::Rsp.index()] += 8;
+            signal::restore_from_rt_sigreturn(&process, runner.thread_mut(), &mut guest)
+                .unwrap_or_else(|err| panic!("restore cpuid fault: {err}"));
+            assert_eq!(guest.rip, cpuid_rip);
+            assert_eq!(guest.gpr, before);
+        }
+        set_cpuid(&mut runner, 1);
+        check_enabled(&mut runner);
     }
 
     #[test]

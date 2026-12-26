@@ -72,6 +72,8 @@ const ARCH_SET_GS: u64 = 0x1001;
 const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_GET_FS: u64 = 0x1003;
 const ARCH_GET_GS: u64 = 0x1004;
+const ARCH_GET_CPUID: u64 = 0x1011;
+const ARCH_SET_CPUID: u64 = 0x1012;
 const MODIFY_LDT_READ: u64 = 0;
 const MODIFY_LDT_WRITE_LEGACY: u64 = 1;
 const MODIFY_LDT_READ_DEFAULT: u64 = 2;
@@ -2421,38 +2423,40 @@ impl LinuxSyscallDispatcher {
 
     fn handle_arch_prctl(
         &self,
+        mode: GuestMode,
         thread: &mut LinuxThread,
         guest: &mut GuestContext,
         code: u64,
         arg: u64,
-    ) -> Result<(), i32> {
-        match code {
-            ARCH_SET_FS => {
+    ) -> Result<u64, i32> {
+        match (mode, code) {
+            (_, ARCH_GET_CPUID) => return Ok(u64::from(!thread.cpuid_faulting())),
+            (_, ARCH_SET_CPUID) => thread.set_cpuid_faulting(arg == 0),
+            (GuestMode::X86_64, ARCH_SET_FS) => {
                 if !is_valid_arch_prctl_base(arg) {
                     return Err(ERRNO_EPERM);
                 }
                 thread.set_fs_base(arg);
                 guest.fs_base = arg;
-                Ok(())
             }
-            ARCH_SET_GS => {
+            (GuestMode::X86_64, ARCH_SET_GS) => {
                 if !is_valid_arch_prctl_base(arg) {
                     return Err(ERRNO_EPERM);
                 }
                 thread.set_gs_base(arg);
                 guest.gs_base = arg;
-                Ok(())
             }
-            ARCH_GET_FS => self
+            (GuestMode::X86_64, ARCH_GET_FS) => self
                 .process
                 .write_memory(arg, &thread.fs_base().to_le_bytes())
-                .map_err(map_memory_error_for_guest),
-            ARCH_GET_GS => self
+                .map_err(map_memory_error_for_guest)?,
+            (GuestMode::X86_64, ARCH_GET_GS) => self
                 .process
                 .write_memory(arg, &thread.gs_base().to_le_bytes())
-                .map_err(map_memory_error_for_guest),
-            _ => Err(ERRNO_EINVAL),
+                .map_err(map_memory_error_for_guest)?,
+            _ => return Err(ERRNO_EINVAL),
         }
+        Ok(0)
     }
 
     fn handle_modify_ldt(
