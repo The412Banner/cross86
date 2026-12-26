@@ -77,7 +77,11 @@ pub extern "C" fn BTCpuProcessInit() {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn BTCpuProcessTerm(_process: Handle, after: i32, _status: u32) {
+pub extern "C" fn BTCpuProcessTerm(handle: Handle, after: i32, _status: u32) {
+    if !windows_aarch64::threads::is_local_termination(handle) {
+        return;
+    }
+    let _defer = thread::defer_suspend();
     let Some(process) = process::get() else {
         return;
     };
@@ -102,6 +106,7 @@ pub extern "C" fn BTCpuThreadInit() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn BTCpuThreadTerm(_thread: Handle, _exit_code: i32) {
+    let _defer = thread::defer_suspend();
     if let Some(process) = process::get() {
         process.reap_threads();
     }
@@ -255,7 +260,11 @@ pub unsafe extern "C" fn BTCpuResetToConsistentState(pointers: *mut ExceptionPoi
     let Some(native_context) = (unsafe { pointers.context_record.as_mut() }) else {
         return STATUS_SUCCESS;
     };
-    if exception::reset(exception_record, native_context) {
+    let handled = {
+        let _defer = thread::defer_suspend();
+        exception::reset(exception_record, native_context)
+    };
+    if handled {
         unsafe {
             ntdll::continue_execution(native_context);
         }
@@ -275,6 +284,7 @@ pub extern "C" fn BTCpuFlushInstructionCacheHeavy(address: *const c_void, size: 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn BTCpuNotifyMemoryDirty(address: *mut c_void, size: usize) {
+    let _defer = thread::defer_suspend();
     invalidate(address, size);
 }
 
@@ -288,6 +298,7 @@ pub extern "C" fn BTCpuNotifyMemoryAlloc(
     status: u32,
 ) {
     if after != 0 && status == 0 && allocation_affects_committed_pages(allocation_type) {
+        let _defer = thread::defer_suspend();
         let start = address as u64;
         let end = start.saturating_add(size as u64);
         if start < end {
@@ -309,9 +320,9 @@ pub extern "C" fn BTCpuNotifyMemoryProtect(
     let Some(process) = process::get() else {
         return;
     };
-    let cross_process = process
-        .thread_control(ntdll::current_thread_id())
-        .is_some_and(|control| control.is_cross_process_work());
+    let _defer = thread::defer_suspend();
+    let cross_process =
+        thread::current_control().is_some_and(|control| control.is_cross_process_work());
     if after == 0 {
         if !cross_process {
             let pending = requested
@@ -362,6 +373,7 @@ pub extern "C" fn BTCpuNotifyMemoryFree(
     after: i32,
     status: u32,
 ) {
+    let _defer = thread::defer_suspend();
     if after == 0 {
         let whole_allocation = size == 0 && free_type & (MEM_DECOMMIT | MEM_RELEASE) != 0;
         let range = if whole_allocation {
@@ -393,6 +405,7 @@ pub extern "C" fn BTCpuNotifyMapViewOfSection(
     _allocation_type: u32,
     _protection: u32,
 ) -> NtStatus {
+    let _defer = thread::defer_suspend();
     let start = address as u64;
     let end = start.saturating_add(size as u64);
     if start < end {
@@ -405,6 +418,7 @@ pub extern "C" fn BTCpuNotifyMapViewOfSection(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn BTCpuNotifyUnmapViewOfSection(address: *mut c_void, after: i32, status: u32) {
+    let _defer = thread::defer_suspend();
     if after == 0 {
         let range = crate::memory::allocation_range(address as u64);
         begin_memory_event(MemoryEvent::Unmap, range);
@@ -469,6 +483,7 @@ fn retire_mapping(start: u64, end: u64) {
 }
 
 fn flush_instruction_cache(address: *const c_void, size: usize) {
+    let _defer = thread::defer_suspend();
     if !address.is_null() {
         invalidate(address, size);
         return;

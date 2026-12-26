@@ -6823,12 +6823,20 @@ fn rdseed_software_fallback_returns_the_helper_result_with_carry_set() {
     any(target_os = "macos", target_os = "linux", target_os = "android")
 ))]
 fn execute_block(output: &super::output::Aarch64CompileOutput, context: &mut GuestContext) {
+    execute_block_with_features(output, context, HostFeatures::empty());
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux", target_os = "android")
+))]
+fn execute_block_with_features(
+    output: &super::output::Aarch64CompileOutput,
+    context: &mut GuestContext,
+    features: HostFeatures,
+) {
     let platform = runtime::platform::native_platform();
-    let backend = Aarch64Backend::new(
-        HostFeatures::empty(),
-        TranslationOptions::default(),
-        platform,
-    );
+    let backend = Aarch64Backend::new(features, TranslationOptions::default(), platform);
     let code = output.code_words();
     let stubs = backend.shared_code();
     let stub_offset = core::mem::size_of_val(code).next_multiple_of(16);
@@ -9517,6 +9525,179 @@ fn audit_regressions_native_execution_afp_and_performance() {
                 "CMPSD imm={imm} MXCSR.IE mismatch for ({a_bits:#x}, {b_bits:#x})"
             );
             assert_eq!(ctx.gpr[0] & 0xff, 1, "CMPSD imm={imm} must preserve CF");
+        }
+    }
+}
+
+#[test]
+fn oryon_nep_renames_only_conflicting_scalar_destinations() {
+    let base = HostFeatures::REQUIRED | HostFeatures::AVX | HostFeatures::FMA3;
+    let afp = base | HostFeatures::AFP;
+    let tuning = HostFeatures::AVOID_NEP_FALSE_DEP;
+    let compile = |bytes: &[u8], features| {
+        compile_with(
+            bytes,
+            CompileRequest::new(0x1000),
+            features,
+            TranslationOptions::default(),
+        )
+        .code_words()
+        .to_vec()
+    };
+    let [dst, lhs, rhs, ..] = JIT_ABI.guest.vectors.map(u32::from);
+    let tmp = JIT_ABI.codegen.scratch_vectors.trailing_zeros();
+    let mov = |to, from| enc::orr_vec(1, to, from, from);
+    let check = |bytes: &[u8], original: u32, replacement: &[u32]| {
+        let mut expected = compile(bytes, afp);
+        let index = expected
+            .iter()
+            .position(|&word| word == original)
+            .unwrap_or_else(|| panic!("missing {original:08x} for {bytes:02x?}"));
+        expected.splice(index..=index, replacement.iter().copied());
+        assert_eq!(compile(bytes, afp | tuning), expected, "{bytes:02x?}");
+        assert_eq!(compile(bytes, base | tuning), compile(bytes, base));
+    };
+    for (opcode, encode) in [
+        (0x58, enc::fadd_scalar as fn(u32, u32, u32, u32) -> u32),
+        (0x59, enc::fmul_scalar),
+        (0x5c, enc::fsub_scalar),
+        (0x5d, enc::fmin_scalar),
+        (0x5e, enc::fdiv_scalar),
+        (0x5f, enc::fmax_scalar),
+    ] {
+        for (prefix, size) in [(0xf2, 0), (0xf3, 1)] {
+            check(
+                &[0xc5, prefix, opcode, 0xc0, 0xc3],
+                encode(size, dst, lhs, dst),
+                &[mov(tmp, lhs), encode(size, tmp, tmp, dst), mov(dst, tmp)],
+            );
+            check(
+                &[0xc5, prefix, opcode, 0xc2, 0xc3],
+                encode(size, dst, lhs, rhs),
+                &[mov(dst, lhs), encode(size, dst, dst, rhs)],
+            );
+            check(
+                &[0xc5, prefix, opcode, 0xca, 0xc3],
+                encode(size, lhs, lhs, rhs),
+                &[encode(size, lhs, lhs, rhs)],
+            );
+        }
+    }
+    check(
+        &[0xc5, 0xf2, 0x5e, 0xc0, 0x66, 0x0f, 0xef, 0xc0, 0xc3],
+        enc::fdiv_scalar(0, tmp, lhs, dst),
+        &[mov(tmp, lhs), enc::fdiv_scalar(0, tmp, tmp, dst)],
+    );
+    check(
+        &[0xc4, 0xe2, 0x71, 0x99, 0xc2, 0xc3],
+        enc::fmadd_scalar(0, tmp, dst, rhs, lhs),
+        &[mov(tmp, lhs), enc::fmadd_scalar(0, tmp, dst, rhs, tmp)],
+    );
+    for (bytes, op, width) in [
+        (
+            &[0xc5, 0xf2, 0x51, 0xc0, 0xc3][..],
+            enc::fsqrt_scalar(0, tmp, dst),
+            4,
+        ),
+        (
+            &[0xc5, 0xf2, 0x5a, 0xc0, 0xc3],
+            enc::fcvt_scalar(0, 1, tmp, dst),
+            8,
+        ),
+        (
+            &[0xc4, 0xe3, 0x71, 0x0b, 0xc0, 0x0b, 0xc3],
+            enc::frintz_scalar(1, tmp, dst),
+            8,
+        ),
+    ] {
+        let before = [op, mov(dst, lhs), enc::ins_elem(width, 0, dst, tmp)];
+        let after = [mov(tmp, lhs), op, mov(dst, tmp)];
+        assert!(compile(bytes, afp).windows(3).any(|w| w == before));
+        assert!(compile(bytes, afp | tuning).windows(3).any(|w| w == after));
+    }
+    for bytes in [
+        &[0xc5, 0xf3, 0x2a, 0xc0, 0xc3],
+        &[0xc5, 0xf2, 0x51, 0xc2, 0xc3],
+        &[0xc5, 0xf8, 0x58, 0xc1, 0xc3],
+    ] {
+        assert_eq!(compile(bytes, afp | tuning), compile(bytes, afp));
+    }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    not(feature = "arm64ec-abi-test"),
+    any(target_os = "macos", target_os = "linux", target_os = "android")
+))]
+#[test]
+fn oryon_nep_native_execution_preserves_values_upper_lanes_and_exceptions() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        const HWCAP2_AFP: u64 = 1 << 20;
+        if unsafe { libc::getauxval(libc::AT_HWCAP2) } & HWCAP2_AFP == 0 {
+            return;
+        }
+    }
+    let afp = HostFeatures::REQUIRED | HostFeatures::AFP | HostFeatures::AVX | HostFeatures::FMA3;
+    let run = |bytes: &[u8], features, input: u64| {
+        let output = compile_with(
+            bytes,
+            CompileRequest::new(0x1000).with_single_instruction(),
+            features,
+            TranslationOptions::default(),
+        );
+        let mut ctx = GuestContext::default();
+        ctx.set_mxcsr(0x1f80);
+        ctx.gpr[0] = 777;
+        ctx.xmm[0] = [0x55; 16];
+        ctx.xmm[0][..8].copy_from_slice(&input.to_le_bytes());
+        ctx.xmm[1] = [0xa5; 16];
+        ctx.xmm[1][..8].copy_from_slice(&0x4028_0000_4140_0000_u64.to_le_bytes());
+        ctx.xmm[2] = [0x33; 16];
+        ctx.xmm[2][..8].copy_from_slice(&0x4000_0000_4000_0000_u64.to_le_bytes());
+        execute_block_with_features(&output, &mut ctx, features);
+        assert_eq!(
+            ctx.runtime.exit.exit_tag(),
+            Some(runtime::execution::ExitTag::Fallthrough)
+        );
+        (ctx.xmm, ctx.mxcsr)
+    };
+    let (xmm, mxcsr) = run(
+        &[0xc5, 0xf2, 0x5e, 0xc0],
+        afp | HostFeatures::AVOID_NEP_FALSE_DEP,
+        0x4010_0000_4080_0000,
+    );
+    assert_eq!(xmm[0][..4], 3.0_f32.to_le_bytes());
+    assert_eq!(xmm[0][4..], xmm[1][4..]);
+    assert_eq!(mxcsr, 0x1f80);
+    let check = |bytes: &[u8], features, input| {
+        let expected = run(bytes, features, input);
+        assert_eq!(
+            run(bytes, features | HostFeatures::AVOID_NEP_FALSE_DEP, input),
+            expected,
+            "{bytes:02x?} {input:016x}"
+        );
+    };
+    for input in [0x4010_0000_4080_0000, 0, 0x7ff0_0000_7f80_0001] {
+        for prefix in [0xf2, 0xf3] {
+            for opcode in [0x58, 0x59, 0x5c, 0x5d, 0x5e, 0x5f, 0x51, 0x5a, 0x2a] {
+                check(&[0xc5, prefix, opcode, 0xc0], afp, input);
+                check(&[0xc5, prefix, opcode, 0xc2], afp, input);
+            }
+        }
+        for opcode in [0x52, 0x53] {
+            check(&[0xc5, 0xf2, opcode, 0xc0], afp, input);
+            check(
+                &[0xc5, 0xf2, opcode, 0xc0],
+                afp | HostFeatures::RPRES,
+                input,
+            );
+        }
+        for opcode in [0x0a, 0x0b] {
+            check(&[0xc4, 0xe3, 0x71, opcode, 0xc0, 0], afp, input);
+        }
+        for opcode in [0x99, 0xa9, 0xb9] {
+            check(&[0xc4, 0xe2, 0x71, opcode, 0xc2], afp, input);
         }
     }
 }

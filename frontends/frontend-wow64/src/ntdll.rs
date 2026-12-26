@@ -1,3 +1,4 @@
+#[cfg(all(target_arch = "aarch64", target_os = "windows"))]
 use core::arch::asm;
 use core::ffi::{c_char, c_void};
 use core::ptr;
@@ -64,13 +65,13 @@ struct ThreadBasicInformation {
 
 #[inline]
 pub fn current_teb() -> *mut u8 {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_os = "windows"))]
     unsafe {
         let teb: *mut u8;
         asm!("mov {teb}, x18", teb = out(reg) teb, options(nomem, nostack, preserves_flags));
         teb
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_os = "windows")))]
     {
         ptr::null_mut()
     }
@@ -442,6 +443,8 @@ pub(crate) struct ThreadHandle(usize);
 impl ThreadHandle {
     pub(crate) fn current() -> Option<Self> {
         const SYNCHRONIZE: u32 = 0x0010_0000;
+        const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+        const THREAD_GET_CONTEXT: u32 = 0x0008;
         let mut handle = ptr::null_mut();
         let status = unsafe {
             NtDuplicateObject(
@@ -449,16 +452,36 @@ impl ThreadHandle {
                 CURRENT_THREAD,
                 CURRENT_PROCESS,
                 &mut handle,
-                SYNCHRONIZE,
+                SYNCHRONIZE | THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT,
                 0,
                 0,
             )
         };
-        (status >= 0 && !handle.is_null()).then_some(Self(handle as usize))
+        (status >= 0 && !handle.is_null()).then(|| Self(handle as usize))
+    }
+
+    pub(crate) fn raw(&self) -> Handle {
+        self.0 as Handle
     }
 
     pub(crate) fn has_exited(&self, timeout: i64) -> bool {
-        unsafe { NtWaitForSingleObject(self.0 as Handle, 0, &timeout) == 0 }
+        unsafe { NtWaitForSingleObject(self.raw(), 0, &timeout) == 0 }
+    }
+
+    pub(crate) fn confirm_suspended(&self) -> bool {
+        const CONTEXT_ARM64_CONTROL: u32 = 0x0040_0001;
+        let mut context: NativeContext = unsafe { core::mem::zeroed() };
+        windows_aarch64::threads::confirm_suspended(
+            || {
+                context.context_flags = CONTEXT_ARM64_CONTROL;
+                unsafe { NtGetContextThread(self.raw(), &mut context) }
+            },
+            || self.has_exited(-10_000),
+        )
+    }
+
+    pub(crate) fn resume(&self) {
+        unsafe { NtResumeThread(self.raw(), ptr::null_mut()) };
     }
 }
 
@@ -729,6 +752,8 @@ unsafe extern "system" {
         return_length: *mut u32,
     ) -> NtStatus;
     fn NtSuspendThread(thread: Handle, previous_count: *mut u32) -> NtStatus;
+    fn NtResumeThread(thread: Handle, previous_count: *mut u32) -> NtStatus;
+    fn NtGetContextThread(thread: Handle, context: *mut NativeContext) -> NtStatus;
     fn NtDuplicateObject(
         source_process: Handle,
         source: Handle,

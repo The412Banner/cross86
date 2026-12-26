@@ -3,6 +3,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use runtime::telemetry::Cross86Telemetry;
 use windows_aarch64::memory::allocation_affects_committed_pages;
+use windows_aarch64::threads::{ThreadRemoval, is_local_termination};
 
 use crate::abi::{
     Arm64EcContext, Arm64EcExtendedContext, CONTEXT_AMD64_FULL, CONTEXT_CONTROL_WORD, CONTEXT_CS,
@@ -16,7 +17,6 @@ use crate::cpu::SystemCpuInformation;
 use crate::deferred_invalidation::MetadataUpdateKind;
 use crate::eflags_sideband;
 use crate::memory_events::{self, EventKind, MemoryRange};
-use crate::process::ThreadRemoval;
 use crate::{call_checker, ntdll, process, thread};
 
 const fn align_up(offset: usize, align: usize) -> usize {
@@ -88,15 +88,17 @@ pub extern "system" fn ProcessInit() -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn ProcessTerm(_handle: *mut c_void, after: i32, _status: i32) {
+pub extern "system" fn ProcessTerm(handle: *mut c_void, after: i32, _status: i32) {
+    if !is_local_termination(handle) {
+        return;
+    }
     let Some(process) = process::get() else {
         return;
     };
     if after == 0 {
-        process.begin_termination();
+        process.begin_termination(current_thread_id().unwrap_or(0));
     } else {
         process.finish_termination();
-        crate::perf_map::flush();
     }
 }
 

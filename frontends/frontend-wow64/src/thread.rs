@@ -31,10 +31,14 @@ use crate::process::{Backend, Process};
 
 const TLS_CACHED_CALLRET: usize = 15;
 const TLS_THREAD_STATE: usize = 16;
+const TLS_THREAD_CONTROL: usize = 17;
 const TLS_ENTRY_CONTEXT: usize = 18;
 const STALE_WRITE_FAULT_RETRIES: u32 = 64;
 const GUEST_ACTIVE: u32 = 1;
 const PAUSE_REQUESTED: u32 = 2;
+const DEFER_UNIT: u32 = 4;
+const SUSPEND_WAIT_RETRIES: u32 = 5000;
+const TERMINATION_WAIT_RETRIES: u32 = 64;
 
 type JitThread = EngineThread<'static, Backend, Wow64Frontend, Wow64Thread>;
 
@@ -58,11 +62,90 @@ impl FrontendThread for Wow64Thread {
     }
 }
 
+#[derive(Default)]
+struct SuspendState(AtomicU32);
+
+pub(crate) struct SuspendDeferGuard<'a>(&'a AtomicU32);
+
+impl Drop for SuspendDeferGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(DEFER_UNIT, Ordering::Release);
+    }
+}
+
+impl SuspendState {
+    fn try_defer(&self) -> Option<SuspendDeferGuard<'_>> {
+        self.0
+            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |state| {
+                (state != PAUSE_REQUESTED).then_some(state + DEFER_UNIT)
+            })
+            .ok()
+            .map(|_| SuspendDeferGuard(&self.0))
+    }
+
+    fn defer(&self) -> SuspendDeferGuard<'_> {
+        loop {
+            if let Some(guard) = self.try_defer() {
+                return guard;
+            }
+            ntdll::delay(0);
+        }
+    }
+
+    fn enter_guest(&self) {
+        while self
+            .0
+            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |state| {
+                (state != PAUSE_REQUESTED && state & GUEST_ACTIVE == 0)
+                    .then_some(state | GUEST_ACTIVE)
+            })
+            .is_err()
+        {
+            ntdll::delay(0);
+        }
+    }
+
+    fn leave_guest(&self) {
+        self.0.fetch_and(!GUEST_ACTIVE, Ordering::Release);
+    }
+
+    fn pause_requested(&self) -> bool {
+        self.0.load(Ordering::Acquire) & PAUSE_REQUESTED != 0
+    }
+
+    fn suspend(
+        &self,
+        mut retries: u32,
+        mut wait_for_exit: impl FnMut() -> bool,
+        ring: impl Fn(u32),
+        suspend: impl FnOnce() -> crate::abi::NtStatus,
+    ) -> crate::abi::NtStatus {
+        while self.0.fetch_or(PAUSE_REQUESTED, Ordering::AcqRel) & PAUSE_REQUESTED != 0 {
+            if retries == 0 || wait_for_exit() {
+                return crate::abi::STATUS_UNSUCCESSFUL;
+            }
+            retries -= 1;
+        }
+        ring(1);
+        let status = loop {
+            if self.0.load(Ordering::Acquire) == PAUSE_REQUESTED {
+                break suspend();
+            }
+            if retries == 0 || wait_for_exit() {
+                break crate::abi::STATUS_UNSUCCESSFUL;
+            }
+            retries -= 1;
+        };
+        ring(0);
+        self.0.fetch_and(!PAUSE_REQUESTED, Ordering::Release);
+        status
+    }
+}
+
 pub struct ThreadControl {
     handle: ntdll::ThreadHandle,
     doorbell: Mutex<usize>,
-    suspend_lock: Mutex<()>,
-    state: AtomicU32,
+    state: SuspendState,
     suspend_sequence: AtomicU32,
     cross_process_work: AtomicBool,
 }
@@ -72,8 +155,7 @@ impl ThreadControl {
         Self {
             handle,
             doorbell: Mutex::new(0),
-            suspend_lock: Mutex::new(()),
-            state: AtomicU32::new(0),
+            state: SuspendState::default(),
             suspend_sequence: AtomicU32::new(0),
             cross_process_work: AtomicBool::new(false),
         }
@@ -81,24 +163,6 @@ impl ThreadControl {
 
     fn bind(&self, doorbell: *mut u32) {
         *self.doorbell.lock() = doorbell as usize;
-    }
-
-    fn enter_guest(&self) {
-        while self
-            .state
-            .compare_exchange(0, GUEST_ACTIVE, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            ntdll::delay(0);
-        }
-    }
-
-    fn leave_guest(&self) {
-        self.state.fetch_and(!GUEST_ACTIVE, Ordering::Release);
-    }
-
-    fn pause_requested(&self) -> bool {
-        self.state.load(Ordering::Acquire) & PAUSE_REQUESTED != 0
     }
 
     pub(crate) fn has_exited(&self, timeout: i64) -> bool {
@@ -113,20 +177,33 @@ impl ThreadControl {
         self.suspend_sequence.fetch_add(1, Ordering::Release);
     }
 
-    fn suspend(&self, target: crate::abi::Handle, count: *mut u32) -> crate::abi::NtStatus {
-        let _suspend = self.suspend_lock.lock();
-        self.state.fetch_or(PAUSE_REQUESTED, Ordering::AcqRel);
-        self.set_doorbell(1);
-        // A normal exit and an interrupt both publish the CPU area before
-        // clearing GUEST_ACTIVE. Watch the thread object as it can also exit.
-        while self.state.load(Ordering::Acquire) & GUEST_ACTIVE != 0 && !self.has_exited(-10_000) {}
-        let status = ntdll::suspend_thread(target, count);
-        if status >= 0 {
-            self.note_suspend();
-        }
-        self.set_doorbell(0);
-        self.state.fetch_and(!PAUSE_REQUESTED, Ordering::Release);
-        status
+    fn suspend(
+        &self,
+        target: crate::abi::Handle,
+        count: *mut u32,
+        retries: u32,
+    ) -> crate::abi::NtStatus {
+        self.state.suspend(
+            retries,
+            || self.has_exited(-10_000),
+            |value| self.set_doorbell(value),
+            || {
+                let status = ntdll::suspend_thread(target, count);
+                if status == crate::abi::STATUS_SUCCESS {
+                    self.note_suspend();
+                    if !self.handle.confirm_suspended() {
+                        self.handle.resume();
+                        return crate::abi::STATUS_UNSUCCESSFUL;
+                    }
+                }
+                status
+            },
+        )
+    }
+
+    pub(crate) fn suspend_for_termination(&self) -> bool {
+        self.suspend(self.handle.raw(), ptr::null_mut(), TERMINATION_WAIT_RETRIES)
+            == crate::abi::STATUS_SUCCESS
     }
 
     fn set_doorbell(&self, value: u32) {
@@ -253,10 +330,10 @@ impl ThreadState {
 
     pub fn simulate(&mut self, entry: *mut NativeContext) {
         // Native dispatch may re-enter after abandoning an earlier JIT frame.
-        self.control.leave_guest();
-        self.control.enter_guest();
+        self.control.state.leave_guest();
+        self.control.state.enter_guest();
         if !self.load_cpu_area() {
-            self.control.leave_guest();
+            self.control.state.leave_guest();
             return;
         }
         unsafe {
@@ -266,7 +343,7 @@ impl ThreadState {
             );
         }
         loop {
-            if self.control.pause_requested() {
+            if self.control.state.pause_requested() {
                 break;
             }
             set_entry_context(entry);
@@ -298,7 +375,7 @@ impl ThreadState {
         }
         set_entry_context(entry);
         self.publish_context();
-        self.control.leave_guest();
+        self.control.state.leave_guest();
         if self.context.runtime.fault.is_generated() {
             crate::exception::raise_guest_fault();
         }
@@ -354,7 +431,7 @@ impl ThreadState {
                 if crate::exception::is_fast_fail(fault) {
                     self.context.rip = exit.rip;
                     self.publish_context();
-                    self.control.leave_guest();
+                    self.control.state.leave_guest();
                     crate::exception::raise_fast_fail(&self.context);
                 }
                 self.context.rip = if crate::exception::is_debug_service_trap(fault) {
@@ -462,9 +539,11 @@ impl ThreadState {
         if status == 0
             && let Some(args) = query
         {
+            let _defer = self.control.state.defer();
             crate::memory::unmask_query(&process.engine, args[1], args[3]);
         }
         if process.bnet_force_x86.is_active() {
+            let _defer = self.control.state.defer();
             status = process
                 .bnet_force_x86
                 .after_syscall(number, u64::from(args_addr), status);
@@ -493,12 +572,12 @@ impl ThreadState {
     fn leave_for_system_service(&mut self) -> u32 {
         let sequence = self.control.suspend_sequence.load(Ordering::Acquire);
         self.publish_context();
-        self.control.leave_guest();
+        self.control.state.leave_guest();
         sequence
     }
 
     fn resume_from_system_service(&mut self, sequence: u32) {
-        self.control.enter_guest();
+        self.control.state.enter_guest();
         if self.control.suspend_sequence.load(Ordering::Acquire) != sequence {
             self.load_cpu_area();
         }
@@ -724,11 +803,13 @@ pub fn initialize_current() -> *mut ThreadState {
     state.load_cpu_area();
     let id = ntdll::current_thread_id();
     let control = Arc::clone(&state.control);
-    if !process.register_thread(id, control, ptr::from_mut(&mut *state)) {
+    let _defer = control.state.defer();
+    if !process.register_thread(id, Arc::clone(&control), ptr::from_mut(&mut *state)) {
         return ptr::null_mut();
     }
     let state = Box::into_raw(state);
     unsafe {
+        write_tls(TLS_THREAD_CONTROL, Arc::as_ptr(&control) as usize);
         write_tls(TLS_THREAD_STATE, state as usize);
         write_tls(TLS_CACHED_CALLRET, 0);
     }
@@ -740,18 +821,35 @@ pub fn current() -> Option<&'static mut ThreadState> {
     unsafe { state.as_mut() }
 }
 
+pub(crate) fn current_control() -> Option<&'static ThreadControl> {
+    if crate::process::get().is_none() || ntdll::current_teb().is_null() {
+        return None;
+    }
+    let control = unsafe { read_tls(TLS_THREAD_CONTROL) } as *const ThreadControl;
+    unsafe { control.as_ref() }
+}
+
+#[must_use]
+pub(crate) fn defer_suspend() -> Option<SuspendDeferGuard<'static>> {
+    current_control().map(|control| control.state.defer())
+}
+
 pub fn suspend(target: crate::abi::Handle, count: *mut u32) -> crate::abi::NtStatus {
     let Ok(id) = ntdll::thread_id(target) else {
         return crate::abi::STATUS_UNSUCCESSFUL;
     };
-    let Some(control) = crate::process::get().and_then(|process| process.thread_control(id)) else {
-        return ntdll::suspend_thread(target, count);
-    };
     if id == ntdll::current_thread_id() {
-        control.note_suspend();
+        if let Some(control) = current_control() {
+            control.note_suspend();
+        }
         return ntdll::suspend_thread(target, count);
     }
-    control.suspend(target, count)
+    let defer = defer_suspend();
+    let Some(control) = crate::process::get().and_then(|process| process.thread_control(id)) else {
+        drop(defer);
+        return ntdll::suspend_thread(target, count);
+    };
+    control.suspend(target, count, SUSPEND_WAIT_RETRIES)
 }
 
 pub struct EntryContextGuard {
@@ -808,6 +906,122 @@ unsafe fn write_tls(index: usize, value: usize) {
 mod tests {
     use super::*;
     use crate::abi::{STATUS_UNSUCCESSFUL, WOW64_CONTEXT_XSTATE_BIT, Wow64ExtendedContext};
+
+    #[test]
+    fn uninitialized_callbacks_have_no_suspend_control() {
+        assert!(current_control().is_none());
+    }
+
+    #[test]
+    fn suspend_waits_for_nested_callbacks_and_closes_the_entry_race() {
+        extern crate std;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let state = SuspendState::default();
+        let outer = state.try_defer().unwrap_or_else(|| panic!("first entry"));
+        let (tx, rx) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let timeout = Duration::from_secs(3);
+        std::thread::scope(|scope| {
+            let state = &state;
+            scope.spawn(move || {
+                let status = state.suspend(
+                    3,
+                    || {
+                        assert!(tx.send(2).is_ok());
+                        assert!(wait.recv_timeout(timeout).is_ok());
+                        false
+                    },
+                    |value| assert!(tx.send(value).is_ok()),
+                    || {
+                        assert!(state.try_defer().is_none());
+                        assert!(tx.send(3).is_ok());
+                        crate::abi::STATUS_SUCCESS
+                    },
+                );
+                assert_eq!(status, crate::abi::STATUS_SUCCESS);
+            });
+            assert_eq!(rx.recv_timeout(timeout), Ok(1));
+            assert_eq!(rx.recv_timeout(timeout), Ok(2));
+            let inner = state.try_defer().unwrap_or_else(|| panic!("nested entry"));
+            drop(inner);
+            assert!(resume.send(()).is_ok());
+            assert_eq!(rx.recv_timeout(timeout), Ok(2));
+            drop(outer);
+            assert!(resume.send(()).is_ok());
+            assert_eq!(rx.recv_timeout(timeout), Ok(3));
+            assert_eq!(rx.recv_timeout(timeout), Ok(0));
+        });
+        assert!(!state.pause_requested());
+        assert!(state.try_defer().is_some());
+        assert_eq!(state.suspend(0, || panic!(), |_| {}, || 42), 42);
+    }
+
+    #[test]
+    fn suspend_waits_for_guest_and_callback_and_recovers_from_exit_or_timeout() {
+        let state = SuspendState(AtomicU32::new(GUEST_ACTIVE));
+        let mut nested = None;
+        let mut waits = 0;
+        let status = state.suspend(
+            2,
+            || {
+                waits += 1;
+                if waits == 1 {
+                    nested = state.try_defer();
+                    assert!(nested.is_some());
+                    state.leave_guest();
+                } else {
+                    drop(nested.take());
+                }
+                false
+            },
+            |_| {},
+            || 42,
+        );
+        assert_eq!((status, waits), (42, 2));
+        let _guard = state
+            .try_defer()
+            .unwrap_or_else(|| panic!("callback entry"));
+        for exited in [true, false] {
+            let mut waits = 0;
+            let doorbell = AtomicU32::new(0);
+            let status = state.suspend(
+                3,
+                || {
+                    waits += 1;
+                    exited
+                },
+                |value| doorbell.store(value, Ordering::Relaxed),
+                || panic!("suspended a protected thread"),
+            );
+            assert_eq!(status, STATUS_UNSUCCESSFUL);
+            assert_eq!(waits, if exited { 1 } else { 3 });
+            assert_eq!(doorbell.load(Ordering::Relaxed), 0);
+            assert!(!state.pause_requested());
+        }
+    }
+
+    #[test]
+    fn a_second_suspender_cannot_cancel_the_first_pause() {
+        let state = SuspendState::default();
+        let status = state.suspend(
+            0,
+            || panic!(),
+            |_| {},
+            || {
+                assert_eq!(
+                    state.suspend(1, || false, |_| panic!(), || panic!()),
+                    STATUS_UNSUCCESSFUL
+                );
+                assert!(state.pause_requested());
+                assert!(state.try_defer().is_none());
+                STATUS_UNSUCCESSFUL
+            },
+        );
+        assert_eq!(status, STATUS_UNSUCCESSFUL);
+        assert!(state.try_defer().is_some());
+    }
 
     fn load_saved_state(guest: &mut GuestContext, saved: &Wow64ExtendedContext) {
         let ymm = unsafe { Wow64Context::xstate(saved.as_ptr()) }

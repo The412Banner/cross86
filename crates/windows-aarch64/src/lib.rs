@@ -5,6 +5,7 @@ extern crate alloc;
 
 pub mod config;
 pub mod memory;
+pub mod threads;
 pub mod xstate;
 
 use core::ffi::c_void;
@@ -655,7 +656,10 @@ mod tests {
         for (midr, tuning) in [
             (0, HostFeatures::empty()),
             (0x511f_0012, HostFeatures::AVOID_RNDRRS),
-            (0x510f_0020, HostFeatures::AVOID_RNDRRS),
+            (
+                0x510f_0020,
+                HostFeatures::AVOID_RNDRRS | HostFeatures::AVOID_NEP_FALSE_DEP,
+            ),
             (0x410f_d821, HostFeatures::AVOID_LDAPUR),
             (0x610f_0010, HostFeatures::empty()),
         ] {

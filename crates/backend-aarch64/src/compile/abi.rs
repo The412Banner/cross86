@@ -1574,6 +1574,9 @@ impl RuntimeAbi {
         }
         if features.contains(HostFeatures::AFP) {
             codegen_features = codegen_features.union(Aarch64Features::AFP);
+            if features.contains(HostFeatures::AVOID_NEP_FALSE_DEP) {
+                codegen_features = codegen_features.union(Aarch64Features::AVOID_NEP_FALSE_DEP);
+            }
             // ARMv8.7 FEAT_RPRES 12-bit FRECPE/FRSQRTE precision is only active
             // when FPCR.AH == 1 (controlled by FEAT_AFP). Without AFP, hardware
             // returns 8-bit estimates that violate x86 RCPPS/RSQRTPS accuracy.

@@ -1390,7 +1390,7 @@ pub fn duplicate_handle(handle: *mut c_void, access: u32) -> Result<OwnedHandle,
     };
     if status < 0 {
         Err(status)
-    } else if duplicate == usize::MAX as *mut c_void {
+    } else if duplicate.is_null() || duplicate == usize::MAX as *mut c_void {
         Err(STATUS_UNSUCCESSFUL)
     } else {
         Ok(OwnedHandle(duplicate))
@@ -1421,6 +1421,26 @@ pub fn thread_info(handle: *mut c_void) -> Result<ThreadInfo, i32> {
 
 pub fn current_thread_info() -> Result<ThreadInfo, i32> {
     thread_info(CURRENT_THREAD)
+}
+
+pub(crate) fn retain_current_thread() -> Result<OwnedHandle, i32> {
+    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+    const THREAD_GET_CONTEXT: u32 = 0x0008;
+    duplicate_handle(
+        CURRENT_THREAD,
+        SYNCHRONIZE | THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT,
+    )
+}
+
+pub(crate) fn suspend_for_termination(thread: &OwnedHandle) -> bool {
+    let handle = thread.raw();
+    if suspend_thread(handle) != 0 {
+        return false;
+    }
+    windows_aarch64::threads::confirm_suspended(
+        || wait_for_suspended_context(handle),
+        || unsafe { NtWaitForSingleObject(handle, 0, &-10_000) == 0 },
+    )
 }
 
 pub fn suspend_thread(handle: *mut c_void) -> i32 {

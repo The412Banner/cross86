@@ -1,7 +1,6 @@
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use backend_aarch64::cpuid::CpuidTable;
 use backend_aarch64::{
@@ -12,11 +11,12 @@ use runtime::code::{BlockBudget, CodeHeap, CodeHeapConfig};
 use runtime::compile::TranslationContext;
 use runtime::frontend::GuestMode;
 use runtime::{Engine, EngineConfig};
-use spin::{Mutex, Once};
+use spin::Once;
 use translator_config::{
     FrontendCapabilities, ProcessConfig, ProgramArch, ProgramFrontend, ResolvedProcessConfig,
 };
 use windows_aarch64::config::{self as config_file, WindowsResolveRequest};
+use windows_aarch64::threads::{ThreadRegistry, ThreadRemoval};
 
 use crate::cpu::{ProcessorInfo, host_features};
 use crate::deferred_invalidation::{
@@ -49,20 +49,7 @@ pub struct Process {
     pub hardware_tso: bool,
     continue_handler: AtomicUsize,
     pending_invalidations: PendingInvalidations,
-    terminating: AtomicBool,
-    threads: Mutex<Vec<ThreadRecord>>,
-}
-
-#[derive(Copy, Clone)]
-struct ThreadRecord {
-    id: usize,
-    state: usize,
-}
-
-pub enum ThreadRemoval {
-    Missing,
-    Removed,
-    StateMismatch,
+    threads: ThreadRegistry<ntdll::OwnedHandle>,
 }
 
 static PROCESS: Once<Process> = Once::new();
@@ -167,8 +154,7 @@ pub fn initialize() -> &'static Process {
             hardware_tso: options.use_hardware_tso,
             continue_handler: AtomicUsize::new(continue_handler),
             pending_invalidations: PendingInvalidations::new_process(),
-            terminating: AtomicBool::new(false),
-            threads: Mutex::new(Vec::with_capacity(256)),
+            threads: ThreadRegistry::with_capacity(256),
         }
     })
 }
@@ -275,41 +261,34 @@ impl Process {
     }
 
     pub fn register_thread(&self, id: usize, state: *mut core::ffi::c_void) -> bool {
-        let mut threads = self.threads.lock();
-        if self.terminating.load(Ordering::Acquire) || threads.iter().any(|thread| thread.id == id)
-        {
+        let Ok(handle) = ntdll::retain_current_thread() else {
             return false;
-        }
-        threads.push(ThreadRecord {
-            id,
-            state: state as usize,
-        });
-        true
+        };
+        self.threads.register(id, state as usize, Arc::new(handle))
     }
 
     pub fn remove_thread(&self, id: usize, state: *mut core::ffi::c_void) -> ThreadRemoval {
-        let mut threads = self.threads.lock();
-        let Some(index) = threads.iter().position(|thread| thread.id == id) else {
-            return ThreadRemoval::Missing;
-        };
-        if threads[index].state != state as usize {
-            return ThreadRemoval::StateMismatch;
-        }
-        threads.swap_remove(index);
-        ThreadRemoval::Removed
+        self.threads.remove(id, state as usize)
     }
 
-    pub fn begin_termination(&self) {
-        let _threads = self.threads.lock();
-        self.terminating.store(true, Ordering::Release);
+    pub fn begin_termination(&self, current: usize) {
+        self.threads.begin_termination(
+            current,
+            ntdll::event_is_set,
+            ntdll::suspend_for_termination,
+        );
     }
 
     pub fn finish_termination(&self) {
-        self.begin_termination();
-        self.engine.invalidate_all();
+        if self.threads.finish_termination() {
+            self.threads.reap(ntdll::event_is_set, |_| {});
+            self.engine.invalidate_all();
+            crate::perf_map::flush();
+        }
         let handler = self.continue_handler.swap(0, Ordering::AcqRel);
         crate::exception::remove_continue_handler(handler);
     }
+
     pub(crate) fn apply_metadata_update(
         &self,
         kind: MetadataUpdateKind,
