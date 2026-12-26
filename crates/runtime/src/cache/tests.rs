@@ -9,6 +9,35 @@ use std::thread;
 use std::time::Duration;
 
 #[test]
+fn native_invalidation_cannot_reenter_or_advance_a_busy_cache() {
+    let cache = BlockCache::default();
+    let generation = cache.generation();
+    let attempt = || cache.try_detach_guest_ranges(|| Some(((), Vec::new())), |(), _, _| ());
+    {
+        let _reader = cache.read_guard();
+        assert!(attempt().is_none());
+    }
+    {
+        let _publisher = cache.publish_lock.lock();
+        assert!(attempt().is_none());
+    }
+    assert!(
+        cache
+            .try_detach_guest_ranges(|| None, |(), _, _| ())
+            .is_none()
+    );
+    assert_eq!(cache.generation(), generation);
+    let result = cache.try_detach_guest_ranges(
+        || Some(((), Vec::new())),
+        |(), _, _| {
+            assert!(attempt().is_none());
+        },
+    );
+    assert!(result.is_some());
+    assert_eq!(cache.generation(), generation + 1);
+}
+
+#[test]
 fn cache_invalidation_lock_waits_for_active_readers() {
     let lock = Arc::new(CacheInvalidationLock::default());
     let reader_ready = Arc::new(Barrier::new(2));

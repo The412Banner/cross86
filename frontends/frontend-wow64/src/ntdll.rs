@@ -6,7 +6,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use runtime::code::CodeHeapPlatform;
-use runtime::memory::{MemoryPerms, SmcPageProtection, SmcPlatform};
+use runtime::memory::{MemoryPerms, SmcPlatform};
 
 use crate::abi::{Handle, MemoryBasicInformation, NativeContext, NtStatus, Wow64Context};
 
@@ -282,16 +282,7 @@ pub fn protect(address: usize, size: usize, protection: u32) -> Result<u32, NtSt
             &mut old,
         )
     };
-    if status < 0 {
-        Err(status)
-    } else {
-        let start = address as u64;
-        let end = start.saturating_add(size as u64);
-        if start < end {
-            crate::memory::invalidate_permission_cache(Some((start, end)));
-        }
-        Ok(old)
-    }
+    if status < 0 { Err(status) } else { Ok(old) }
 }
 
 pub fn query(address: u64) -> Result<MemoryBasicInformation, NtStatus> {
@@ -311,8 +302,11 @@ pub fn query(address: u64) -> Result<MemoryBasicInformation, NtStatus> {
 }
 
 pub fn is_writable_memory(address: u64) -> bool {
-    crate::memory::cached_memory_perms(address)
-        .is_ok_and(|perms| perms.contains(MemoryPerms::WRITE))
+    address <= u64::from(u32::MAX)
+        && query(address).is_ok_and(|info| {
+            info.state == MEM_COMMIT
+                && crate::memory::memory_perms(info.protect).contains(MemoryPerms::WRITE)
+        })
 }
 
 pub fn delay(milliseconds: u32) {
@@ -570,20 +564,27 @@ pub fn code_heap_platform() -> CodeHeapPlatform {
     }
 }
 
+fn committed_protection(address: usize) -> Option<u32> {
+    let info = query(address as u64).ok()?;
+    (info.state == MEM_COMMIT).then_some(info.protect)
+}
+
 #[must_use]
 pub fn smc_platform() -> SmcPlatform {
     SmcPlatform {
         page_size: || 4096,
         protect_page: |address, size, _| {
-            let info = query(address as u64).ok()?;
-            let guarded = windows_aarch64::memory::write_guard(info.protect)?;
-            let original = protect(address, size, guarded).ok()?;
-            Some(SmcPageProtection { original, guarded })
+            windows_aarch64::memory::protect_smc_page(
+                || committed_protection(address),
+                |value| protect(address, size, value).ok(),
+            )
         },
         restore_page: |address, size, protection| {
-            query(address as u64)
-                .is_ok_and(|info| info.state == MEM_COMMIT && info.protect == protection.guarded)
-                && protect(address, size, protection.original).is_ok()
+            windows_aarch64::memory::restore_smc_page(
+                protection,
+                || committed_protection(address),
+                |value| protect(address, size, value).ok(),
+            )
         },
     }
 }

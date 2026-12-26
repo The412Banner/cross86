@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use code_cache::SharedWriter;
 use runtime::code::CodeHeapPlatform;
-use runtime::memory::{SmcPageProtection, SmcPlatform};
+use runtime::memory::SmcPlatform;
 
 use crate::abi::{Arm64EcContext, CONTEXT_AMD64_CONTROL, CONTEXT_FLAGS, current_peb};
 use crate::memory_events;
@@ -1656,7 +1656,7 @@ pub fn protect(address: *mut c_void, size: usize, protection: u32) -> Result<u32
             .filter(|&end| end > start)
             .map(|end| (start, end));
         crate::syscall_fastpath::invalidate();
-        crate::memory::invalidate_permission_cache(range);
+        crate::memory::protection_changed(range);
         Ok(old)
     }
 }
@@ -1804,7 +1804,7 @@ fn require_writable_memory(address: u64, length: usize) -> Result<(), i32> {
     let mut cursor = address;
     while cursor < end {
         let cursor_usize = usize::try_from(cursor).map_err(|_| STATUS_ACCESS_VIOLATION)?;
-        let info = query(cursor_usize)?;
+        let info = crate::syscall_fastpath::query_uncached(cursor_usize)?;
         if info.state != MEM_COMMIT || !protection_allows_write(info.protection) {
             return Err(STATUS_ACCESS_VIOLATION);
         }
@@ -1931,20 +1931,27 @@ pub(crate) fn flush_instruction_cache(address: usize, size: usize) {
     }
 }
 
+fn committed_protection(address: usize) -> Option<u32> {
+    let info = crate::syscall_fastpath::query_uncached(address).ok()?;
+    (info.state == MEM_COMMIT).then_some(info.protection)
+}
+
 #[must_use]
 pub fn smc_platform() -> SmcPlatform {
     SmcPlatform {
         page_size: || 4096,
         protect_page: |address, size, _| {
-            let info = crate::syscall_fastpath::query_uncached(address).ok()?;
-            let guarded = windows_aarch64::memory::write_guard(info.protection)?;
-            let original = protect(address as *mut c_void, size, guarded).ok()?;
-            Some(SmcPageProtection { original, guarded })
+            windows_aarch64::memory::protect_smc_page(
+                || committed_protection(address),
+                |value| protect(address as *mut c_void, size, value).ok(),
+            )
         },
         restore_page: |address, size, protection| {
-            crate::syscall_fastpath::query_uncached(address)
-                .is_ok_and(|info| info.state == MEM_COMMIT && info.protection == protection.guarded)
-                && protect(address as *mut c_void, size, protection.original).is_ok()
+            windows_aarch64::memory::restore_smc_page(
+                protection,
+                || committed_protection(address),
+                |value| protect(address as *mut c_void, size, value).ok(),
+            )
         },
     }
 }

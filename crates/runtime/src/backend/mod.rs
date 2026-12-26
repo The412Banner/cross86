@@ -659,6 +659,11 @@ pub trait Frontend: CodeSource {
         Ok(MemoryPerms::READ | MemoryPerms::WRITE | MemoryPerms::EXEC)
     }
 
+    fn is_writable_memory(&self, guest_addr: u64) -> bool {
+        self.query_memory_perms(guest_addr)
+            .is_ok_and(|perms| perms.contains(MemoryPerms::WRITE))
+    }
+
     /// Whether direct translations starting at `guest_rip` must validate their
     /// source bytes on every entry. Frontends should answer from the same
     /// mapping metadata used by `query_executable_range` rather than issuing a

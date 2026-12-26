@@ -97,6 +97,17 @@ impl MachineState for NativeMachine<'_> {
     }
 }
 
+fn native_write_address(exception: &ExceptionRecord) -> Option<u64> {
+    let address = exception.exception_information[1] as u64;
+    (exception.exception_code == EXCEPTION_ACCESS_VIOLATION
+        && exception.exception_flags & 1 == 0
+        && (2..=15).contains(&exception.number_parameters)
+        && exception.exception_information[0] == EXCEPTION_WRITE_FAULT
+        && address != 0
+        && address <= u64::from(u32::MAX))
+    .then_some(address)
+}
+
 fn recover_callret_guard(
     exception: &ExceptionRecord,
     native: &mut NativeContext,
@@ -186,15 +197,13 @@ pub fn reset(exception: &mut ExceptionRecord, native: &mut NativeContext) -> boo
                     native.pc = site.host_return;
                     return true;
                 }
-                if exception.exception_code == EXCEPTION_ACCESS_VIOLATION
-                    && process
-                        .engine
-                        .handle_smc_fault(exception.exception_information[1] as u64)
-                        .is_some()
-                {
-                    return true;
-                }
-                return false;
+                return native_write_address(exception).is_some_and(|address| {
+                    process.engine.handle_host_write_fault(
+                        address,
+                        &mut state.last_smc_restore,
+                        || crate::ntdll::delay(0),
+                    )
+                });
             }
         }
     };
@@ -208,6 +217,7 @@ pub fn reset(exception: &mut ExceptionRecord, native: &mut NativeContext) -> boo
     };
 
     if exception.exception_code == EXCEPTION_ACCESS_VIOLATION
+        && exception.number_parameters >= 2
         && matches!(site.kind, FaultKind::Memory { write: true, .. })
     {
         let fault_address = exception.exception_information[1] as u64;
@@ -403,6 +413,44 @@ mod tests {
             number_parameters: 0,
             exception_information: [0; 15],
         }
+    }
+
+    #[test]
+    fn only_continuable_write_violations_can_reopen_native_pages() {
+        let mut exception = empty_record();
+        exception.exception_code = EXCEPTION_ACCESS_VIOLATION;
+        exception.exception_information[1] = 0x01ab_0808;
+        exception.number_parameters = 2;
+        for access in [0, 8] {
+            exception.exception_information[0] = access;
+            assert_eq!(native_write_address(&exception), None);
+        }
+        exception.exception_information[0] = EXCEPTION_WRITE_FAULT;
+        assert_eq!(native_write_address(&exception), Some(0x01ab_0808));
+        exception.number_parameters = 1;
+        assert_eq!(native_write_address(&exception), None);
+        exception.number_parameters = 2;
+        exception.exception_flags = 1;
+        assert_eq!(native_write_address(&exception), None);
+        exception.exception_flags = 0;
+        exception.exception_code = STATUS_GUARD_PAGE_VIOLATION;
+        assert_eq!(native_write_address(&exception), None);
+    }
+
+    #[test]
+    fn denied_write_reports_the_store_address_and_guest_instruction() {
+        let mut context = GuestContext::default();
+        context.guest.rip = 0x0040_1786;
+        context.runtime.exit = ExitRecord::with_tag_rip(ExitTag::WriteFault, context.rip);
+        context.runtime.exit.arg0 = 0x01ab_0808;
+        context.runtime.fault =
+            SynchronousFault::with_cause(TrapVector::Pf, ExceptionCause::MemoryProtection, 0b111);
+        let mut record = empty_record();
+        publish_guest_exception(&mut record, &context, None);
+        assert_eq!(record.exception_code, EXCEPTION_ACCESS_VIOLATION);
+        assert_eq!(record.exception_address as usize, 0x0040_1786);
+        assert_eq!(record.number_parameters, 2);
+        assert_eq!(&record.exception_information[..2], &[1, 0x01ab_0808]);
     }
 
     #[test]

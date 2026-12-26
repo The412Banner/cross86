@@ -6,16 +6,12 @@ use spin::RwLock;
 
 use runtime::compile::{CodeSource, MemoryOrderOverride};
 use runtime::frontend::Frontend;
-use runtime::memory::{
-    ExecutableRange, FrontendMemoryError, GuestRange, MemoryPerms, SmcWriteAlias,
-};
+use runtime::memory::{ExecutableRange, FrontendMemoryError, MemoryPerms};
 
 use crate::ntdll;
 
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_IMAGE: u32 = 0x0100_0000;
-const PAGE_NOCACHE: u32 = 0x200;
-const PAGE_WRITECOMBINE: u32 = 0x400;
 const PE32_OPTIONAL_HEADER_MAGIC: u16 = 0x10b;
 const PE32_DATA_DIRECTORY_OFFSET: usize = 96;
 const IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG: usize = 10;
@@ -28,7 +24,6 @@ const IMAGE_SECTION_HEADER_SIZE: usize = 40;
 const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 const MAX_PE_SECTIONS: usize = 96;
 const CODE_RANGE_CACHE_SIZE: usize = 256;
-const PERMISSION_CACHE_SIZE: usize = 256;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct AddressRange {
@@ -117,78 +112,6 @@ impl CodeRangeCache {
                 ranges_overlap(start, end, entry.mapping_start, entry.mapping_end)
                     || ranges_overlap(start, end, entry.code_start, entry.code_end)
             });
-            if !evict {
-                self.entries[retained] = entry;
-                retained += 1;
-            }
-        }
-        self.len = retained;
-    }
-}
-
-#[derive(Copy, Clone)]
-struct PermissionCacheEntry {
-    start: u64,
-    end: u64,
-    perms: MemoryPerms,
-    stamp: u64,
-}
-
-impl PermissionCacheEntry {
-    const EMPTY: Self = Self {
-        start: 0,
-        end: 0,
-        perms: MemoryPerms::empty(),
-        stamp: 0,
-    };
-}
-
-struct PermissionCache {
-    entries: [PermissionCacheEntry; PERMISSION_CACHE_SIZE],
-    len: usize,
-    clock: u64,
-}
-
-impl PermissionCache {
-    const fn new() -> Self {
-        Self {
-            entries: [PermissionCacheEntry::EMPTY; PERMISSION_CACHE_SIZE],
-            len: 0,
-            clock: 0,
-        }
-    }
-
-    fn find(&self, address: u64) -> Option<MemoryPerms> {
-        let index = self.entries[..self.len].partition_point(|entry| entry.start <= address);
-        let entry = self.entries.get(index.checked_sub(1)?)?;
-        (address < entry.end).then_some(entry.perms)
-    }
-
-    fn insert(&mut self, mut entry: PermissionCacheEntry) {
-        self.invalidate(Some((entry.start, entry.end)));
-        if self.len == PERMISSION_CACHE_SIZE {
-            let victim = self.entries[..self.len]
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, entry)| entry.stamp)
-                .map_or(0, |(index, _)| index);
-            self.entries.copy_within(victim + 1..self.len, victim);
-            self.len -= 1;
-        }
-        let index = self.entries[..self.len].partition_point(|cached| cached.start < entry.start);
-        self.entries.copy_within(index..self.len, index + 1);
-        self.clock = self.clock.wrapping_add(1).max(1);
-        entry.stamp = self.clock;
-        self.entries[index] = entry;
-        self.len += 1;
-    }
-
-    fn invalidate(&mut self, range: Option<(u64, u64)>) {
-        let mut retained = 0;
-        for index in 0..self.len {
-            let entry = self.entries[index];
-            let evict = range
-                .is_none_or(|(start, end)| ranges_overlap(start, end, entry.start, entry.end));
             if !evict {
                 self.entries[retained] = entry;
                 retained += 1;
@@ -440,7 +363,6 @@ impl ModuleCache {
 
 static CODE_RANGE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 static CODE_RANGE_CACHE: RwLock<CodeRangeCache> = RwLock::new(CodeRangeCache::new());
-static PERMISSION_CACHE: RwLock<PermissionCache> = RwLock::new(PermissionCache::new());
 static MODULE_CACHE: RwLock<ModuleCache> = RwLock::new(ModuleCache::new());
 
 const fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
@@ -471,16 +393,8 @@ fn advance_access_cursor(accesses: &[u64], mut cursor: usize, target: u64) -> us
 
 pub(crate) fn invalidate_code_range_cache(range: Option<(u64, u64)>) {
     let mut code_ranges = CODE_RANGE_CACHE.write();
-    let mut permissions = PERMISSION_CACHE.write();
     CODE_RANGE_SEQUENCE.fetch_add(1, Ordering::Release);
     code_ranges.invalidate(range);
-    permissions.invalidate(range);
-}
-
-pub(crate) fn invalidate_permission_cache(range: Option<(u64, u64)>) {
-    let mut permissions = PERMISSION_CACHE.write();
-    CODE_RANGE_SEQUENCE.fetch_add(1, Ordering::Release);
-    permissions.invalidate(range);
 }
 
 pub(crate) fn poison_read_only(start: u64, end: u64) -> Vec<(u64, u64)> {
@@ -556,51 +470,6 @@ pub(crate) fn unmask_query(engine: &crate::process::ProcessEngine, address: u32,
         info[12..16].copy_from_slice(&size.to_le_bytes());
         info[20..24].copy_from_slice(&protection.to_le_bytes());
         let _ = ntdll::write_memory(u64::from(output) + 12, &info[12..24]);
-    }
-}
-
-pub(crate) fn cached_memory_perms(guest_addr: u64) -> Result<MemoryPerms, FrontendMemoryError> {
-    if guest_addr > u32::MAX as u64 {
-        return Err(FrontendMemoryError::Unmapped);
-    }
-    loop {
-        let sequence = CODE_RANGE_SEQUENCE.load(Ordering::Acquire);
-        let cache = PERMISSION_CACHE.read();
-        let entry = cache.find(guest_addr);
-        if CODE_RANGE_SEQUENCE.load(Ordering::Acquire) != sequence {
-            drop(cache);
-            continue;
-        }
-        if let Some(perms) = entry {
-            return Ok(perms);
-        }
-        drop(cache);
-
-        let info = ntdll::query(guest_addr).map_err(|_| FrontendMemoryError::Unmapped)?;
-        if info.state != MEM_COMMIT {
-            return Err(FrontendMemoryError::Unmapped);
-        }
-        if info.protect & ntdll::PAGE_GUARD != 0 {
-            return Ok(MemoryPerms::empty());
-        }
-        let perms = memory_perms(info.protect);
-        let start = info.base_address as u64;
-        let end = start
-            .saturating_add(info.region_size as u64)
-            .min(1_u64 << 32);
-        if start < end {
-            let mut cache = PERMISSION_CACHE.write();
-            if CODE_RANGE_SEQUENCE.load(Ordering::Acquire) != sequence {
-                continue;
-            }
-            cache.insert(PermissionCacheEntry {
-                start,
-                end,
-                perms,
-                stamp: 0,
-            });
-        }
-        return Ok(perms);
     }
 }
 
@@ -1286,37 +1155,26 @@ impl Frontend for Wow64Frontend {
     }
 
     fn query_memory_perms(&self, guest_addr: u64) -> Result<MemoryPerms, FrontendMemoryError> {
-        cached_memory_perms(guest_addr)
+        if guest_addr > u64::from(u32::MAX) {
+            return Err(FrontendMemoryError::Unmapped);
+        }
+        let info = ntdll::query(guest_addr).map_err(|_| FrontendMemoryError::Unmapped)?;
+        if info.state != MEM_COMMIT {
+            return Err(FrontendMemoryError::Unmapped);
+        }
+        Ok(memory_perms(info.protect))
     }
 
-    fn smc_write_aliases(&self, range: GuestRange) -> Vec<SmcWriteAlias> {
-        let Ok(info) = ntdll::query(range.start) else {
-            return Vec::new();
-        };
-        let perms = memory_perms(info.protect);
-        if !perms.contains(MemoryPerms::WRITE) || !perms.contains(MemoryPerms::EXEC) {
-            return Vec::new();
-        }
-        let start = range.start.max(info.base_address as u64);
-        let end = range
-            .end
-            .min(info.base_address as u64 + info.region_size as u64);
-        if start >= end {
-            return Vec::new();
-        }
-        alloc::vec![SmcWriteAlias {
-            write_start: start,
-            write_end: end,
-            exec_start: start,
-            exec_end: end,
-            write_perms: perms,
-        }]
+    fn is_writable_memory(&self, guest_addr: u64) -> bool {
+        ntdll::is_writable_memory(guest_addr)
     }
 }
 
 pub fn memory_perms(protection: u32) -> MemoryPerms {
-    let protection = protection & !(ntdll::PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE);
-    match protection {
+    if protection & ntdll::PAGE_GUARD != 0 {
+        return MemoryPerms::empty();
+    }
+    match protection & 0xff {
         ntdll::PAGE_READONLY => MemoryPerms::READ,
         ntdll::PAGE_READWRITE | ntdll::PAGE_WRITECOPY => MemoryPerms::READ | MemoryPerms::WRITE,
         ntdll::PAGE_EXECUTE => MemoryPerms::EXEC,
@@ -1333,7 +1191,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn code_range_and_permission_caches_lookup_and_invalidate() {
+    fn code_range_cache_lookup_and_invalidate() {
         let mut ranges = CodeRangeCache::new();
         ranges.insert(CodeRangeCacheEntry {
             mapping_start: 0x1000_0000,
@@ -1348,20 +1206,6 @@ mod tests {
         assert!(ranges.find(0x1001_0000).is_none());
         ranges.invalidate(Some((0x1001_8000, 0x1001_9000)));
         assert!(ranges.find(0x1000_1000).is_none());
-
-        let mut perms = PermissionCache::new();
-        perms.insert(PermissionCacheEntry {
-            start: 0x2000_0000,
-            end: 0x2000_2000,
-            perms: MemoryPerms::READ | MemoryPerms::EXEC,
-            stamp: 0,
-        });
-        assert_eq!(
-            perms.find(0x2000_1000),
-            Some(MemoryPerms::READ | MemoryPerms::EXEC)
-        );
-        perms.invalidate(Some((0x2000_1000, 0x2000_2000)));
-        assert_eq!(perms.find(0x2000_1000), None);
     }
 
     #[test]
@@ -1448,5 +1292,92 @@ mod tests {
         assert_eq!(affected, vec![(0x1000_0000, 0x1001_0000)]);
         assert!(cache.is_poisoned(0x1000_1550));
         assert!(!cache.is_poisoned(0x1000_1000));
+    }
+}
+
+#[cfg(all(test, not(target_os = "windows")))]
+mod write_fault_tests {
+    use super::Wow64Frontend;
+    use crate::ntdll;
+    use core::ffi::c_void;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use runtime::frontend::Frontend;
+    use runtime::memory::MemoryPerms;
+
+    const ADDRESS: u64 = 0x01ab_0808;
+    static PROTECTION: AtomicU32 = AtomicU32::new(ntdll::PAGE_EXECUTE_READ);
+
+    #[unsafe(export_name = "NtQueryVirtualMemory")]
+    unsafe extern "system" fn query(
+        _: *mut c_void,
+        address: *const c_void,
+        _: u32,
+        output: *mut c_void,
+        _: usize,
+        _: *mut usize,
+    ) -> i32 {
+        if address as u64 != ADDRESS {
+            return -1;
+        }
+        let mut info: crate::abi::MemoryBasicInformation = unsafe { core::mem::zeroed() };
+        info.base_address = (ADDRESS & !0xfff) as *mut c_void;
+        info.region_size = 4096;
+        info.protect = PROTECTION.load(Ordering::Acquire);
+        info.state = if info.protect == 0 {
+            0x2000
+        } else {
+            super::MEM_COMMIT
+        };
+        info.memory_type = super::MEM_IMAGE;
+        unsafe {
+            output
+                .cast::<crate::abi::MemoryBasicInformation>()
+                .write(info)
+        };
+        0
+    }
+
+    #[test]
+    fn write_fault_and_registration_observe_live_protection() {
+        let frontend = Wow64Frontend;
+        assert_eq!(
+            frontend.query_memory_perms(ADDRESS),
+            Ok(MemoryPerms::READ | MemoryPerms::EXEC)
+        );
+        assert!(!ntdll::is_writable_memory(ADDRESS));
+        PROTECTION.store(ntdll::PAGE_EXECUTE_READWRITE, Ordering::Release);
+        assert!(frontend.is_writable_memory(ADDRESS));
+        assert_eq!(
+            frontend.query_memory_perms(ADDRESS),
+            Ok(MemoryPerms::READ | MemoryPerms::WRITE | MemoryPerms::EXEC)
+        );
+        for protection in [
+            ntdll::PAGE_READONLY,
+            ntdll::PAGE_EXECUTE_READ,
+            ntdll::PAGE_NOACCESS,
+            ntdll::PAGE_GUARD | ntdll::PAGE_EXECUTE_READWRITE,
+            0,
+        ] {
+            PROTECTION.store(protection, Ordering::Release);
+            assert!(!frontend.is_writable_memory(ADDRESS));
+            assert!(
+                !frontend
+                    .query_memory_perms(ADDRESS)
+                    .is_ok_and(|perms| perms.contains(MemoryPerms::WRITE))
+            );
+        }
+        assert!(!frontend.is_writable_memory(ADDRESS + 1));
+        assert!(frontend.query_memory_perms(ADDRESS + 1).is_err());
+        for protection in [
+            ntdll::PAGE_READWRITE,
+            ntdll::PAGE_WRITECOPY,
+            ntdll::PAGE_EXECUTE_WRITECOPY,
+            ntdll::PAGE_EXECUTE_READWRITE | 0x200,
+        ] {
+            PROTECTION.store(protection, Ordering::Release);
+            assert!(frontend.is_writable_memory(ADDRESS));
+        }
+        assert!(!ntdll::is_writable_memory(1 << 32));
+        assert!(Wow64Frontend.query_memory_perms(1 << 32).is_err());
     }
 }

@@ -1721,14 +1721,35 @@ impl BlockCache {
         let _publish = self.publish_lock.lock();
         let next_generation = self.generation().wrapping_add(1);
         let ranges = select_ranges();
-        if ranges.is_empty() {
-            let retired = Vec::new();
-            let result = after_detached(&ranges, &retired);
-            drop(_invalidation);
-            return (retired, result, next_generation);
+        let retired = self.detach_guest_ranges_locked(&ranges);
+        for unit in &retired {
+            on_detached(&unit.unit);
         }
+        let result = after_detached(&ranges, &retired);
+        drop(_invalidation);
+        (retired, result, next_generation)
+    }
 
-        let retired_keys = self.unit_keys_intersecting_ranges(&ranges);
+    pub(crate) fn try_detach_guest_ranges<G, R>(
+        &self,
+        select: impl FnOnce() -> Option<(G, Vec<GuestRange>)>,
+        after_detached: impl FnOnce(G, &[GuestRange], &[CachedUnit]) -> R,
+    ) -> Option<R> {
+        let mut invalidation = self.invalidation_lock.try_invalidation()?;
+        let _publish = self.publish_lock.try_lock()?;
+        let (guard, ranges) = select()?;
+        invalidation.advance = true;
+        let retired = self.detach_guest_ranges_locked(&ranges);
+        let result = after_detached(guard, &ranges, &retired);
+        drop(invalidation);
+        Some(result)
+    }
+
+    fn detach_guest_ranges_locked(&self, ranges: &[GuestRange]) -> Vec<CachedUnit> {
+        if ranges.is_empty() {
+            return Vec::new();
+        }
+        let retired_keys = self.unit_keys_intersecting_ranges(ranges);
         let mut units = self.units.lock();
 
         let mut retired_units = Vec::new();
@@ -1745,14 +1766,8 @@ impl BlockCache {
             }
         }
         drop(units);
-        self.remove_interior_records_covered_by(&ranges);
-
-        for unit in &retired_units {
-            on_detached(&unit.unit);
-        }
-        let result = after_detached(&ranges, &retired_units);
-        drop(_invalidation);
-        (retired_units, result, next_generation)
+        self.remove_interior_records_covered_by(ranges);
+        retired_units
     }
 
     #[cfg(test)]

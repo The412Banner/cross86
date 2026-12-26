@@ -505,6 +505,22 @@ impl GuestMemoryMap {
         self.find_region(guest_addr).map(|region| region.perms)
     }
 
+    pub(crate) fn is_writable_memory(&self, guest_addr: u64) -> bool {
+        if !self
+            .perms_at(guest_addr)
+            .is_some_and(|perms| perms.contains(MappingPerms::WRITE))
+        {
+            return false;
+        }
+        let Some(host) = self.host_address_for_guest(guest_addr) else {
+            return false;
+        };
+        read_proc_self_maps().is_ok_and(|maps| {
+            maps.iter()
+                .any(|region| (region.start..region.end).contains(&host) && region.perms.write)
+        })
+    }
+
     #[must_use]
     pub fn range_has_perms(
         &self,

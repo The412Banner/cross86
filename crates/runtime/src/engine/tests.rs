@@ -4024,3 +4024,314 @@ fn engine_memory_protect_unmasks_and_pins_smc_write_guard() {
     );
     assert!(engine.handle_smc_fault(guest_rip).is_none());
 }
+
+mod write_faults {
+    use super::*;
+
+    const BASE: u64 = 0x01ab_0000;
+    const RX: u8 = 0x20;
+    const RWX: u8 = 0x40;
+    const GUARD: u8 = 0x80;
+    static PAGES: [AtomicU8; 6] = [const { AtomicU8::new(RWX) }; 6];
+
+    fn page(address: u64) -> &'static AtomicU8 {
+        &PAGES[((address - BASE) >> 12) as usize]
+    }
+
+    #[derive(Default)]
+    struct FaultFrontend {
+        probe: Option<Arc<Barrier>>,
+    }
+
+    impl CodeSource for FaultFrontend {
+        fn query_executable_range(
+            &self,
+            guest_rip: u64,
+        ) -> Result<ExecutableRange, FrontendMemoryError> {
+            TestFrontend.query_executable_range(guest_rip)
+        }
+
+        fn read_code(&self, _: u64, dst: &mut [u8]) -> Result<(), FrontendMemoryError> {
+            dst.fill(0x90);
+            Ok(())
+        }
+    }
+
+    impl Frontend for FaultFrontend {
+        fn query_memory_perms(&self, address: u64) -> Result<MemoryPerms, FrontendMemoryError> {
+            match page(address).load(Ordering::Acquire) {
+                RWX => Ok(MemoryPerms::READ | MemoryPerms::WRITE | MemoryPerms::EXEC),
+                RX => Ok(MemoryPerms::READ | MemoryPerms::EXEC),
+                GUARD => Ok(MemoryPerms::empty()),
+                _ => Err(FrontendMemoryError::Unmapped),
+            }
+        }
+
+        fn is_writable_memory(&self, address: u64) -> bool {
+            if let Some(probe) = &self.probe {
+                probe.wait();
+                probe.wait();
+            }
+            page(address).load(Ordering::Acquire) == RWX
+        }
+    }
+
+    fn engine(probe: Option<Arc<Barrier>>) -> Engine<MockBackend, FaultFrontend> {
+        let platform = SmcPlatform {
+            page_size: smc_page_size,
+            protect_page: |addr, _, _| {
+                page(addr as u64)
+                    .compare_exchange(RWX, RX, Ordering::AcqRel, Ordering::Acquire)
+                    .ok()?;
+                Some(SmcPageProtection {
+                    original: RWX.into(),
+                    guarded: RX.into(),
+                })
+            },
+            restore_page: |addr, _, guard| {
+                page(addr as u64)
+                    .compare_exchange(
+                        guard.guarded as u8,
+                        guard.original as u8,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+            },
+        };
+        Engine::new(
+            MockBackend::default(),
+            FaultFrontend { probe },
+            EngineConfig::default().with_smc_platform(platform),
+            test_code_heap(),
+        )
+    }
+
+    fn publish(engine: &Engine<MockBackend, FaultFrontend>, address: u64) {
+        engine
+            .resolve_block(CompileRequest::new(address))
+            .unwrap_or_else(|err| panic!("resolve failed: {err:?}"));
+    }
+
+    #[test]
+    fn forgotten_and_reprotected_page_retries_the_faulting_instruction() {
+        let engine = engine(None);
+        let writer = engine.new_thread(TestFrontend);
+        let address = BASE + 0x808;
+        for reusable in [false, true] {
+            publish(&engine, BASE);
+            assert_eq!(page(address).load(Ordering::Acquire), RX);
+            thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        if reusable {
+                            engine.invalidate_guest_range_reusable(BASE, BASE + 6);
+                        } else {
+                            engine.invalidate_guest_range(BASE, BASE + 6);
+                        }
+                    })
+                    .join()
+                    .unwrap_or_else(|_| panic!("flush failed"));
+                assert!(engine.handle_smc_fault(address).is_none());
+                assert_eq!(page(address).load(Ordering::Acquire), RWX);
+                assert!(writer.resolve_write_fault(address, || panic!("unexpected wait")));
+                assert!(writer.code_write_retry_pending());
+                writer.pending_code_write().complete_instruction_retry();
+                scope.spawn(|| publish(&engine, BASE));
+            });
+            assert_eq!(page(address).load(Ordering::Acquire), RX);
+            assert!(engine.has_smc_write_guard(address));
+            assert!(writer.resolve_write_fault(address, || panic!("unexpected wait")));
+            assert!(writer.code_write_retry_pending());
+            assert_eq!(page(address).load(Ordering::Acquire), RWX);
+            writer.pending_code_write().complete_instruction_retry();
+        }
+    }
+
+    #[test]
+    fn range_retirement_restores_permissions_before_advancing_the_generation() {
+        static RESTORE: std::sync::LazyLock<Barrier> = std::sync::LazyLock::new(|| Barrier::new(2));
+        let platform = SmcPlatform {
+            restore_page: |_, _, _| {
+                RESTORE.wait();
+                RESTORE.wait();
+                true
+            },
+            ..smc_platform()
+        };
+        let engine = Engine::new(
+            MockBackend::default(),
+            WritableFrontend,
+            EngineConfig::default().with_smc_platform(platform),
+            test_code_heap(),
+        );
+        let code = 0xc390_u32;
+        let request = CompileRequest::new(core::ptr::from_ref(&code) as u64);
+        let start = request.guest_rip;
+        for reusable in [false, true] {
+            engine
+                .resolve_block(request)
+                .unwrap_or_else(|err| panic!("resolve: {err:?}"));
+            let generation = engine.cache.generation();
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    if reusable {
+                        engine.invalidate_guest_range_reusable(start, start + 2);
+                    } else {
+                        engine.invalidate_guest_range(start, start + 2);
+                    }
+                });
+                RESTORE.wait();
+                let during = engine.cache.generation();
+                RESTORE.wait();
+                assert_eq!(during, generation);
+            });
+            assert_eq!(engine.cache.generation(), generation + 1);
+        }
+    }
+
+    #[test]
+    fn permission_probe_excludes_reprotection_until_the_retry_decision() {
+        let base = BASE + 0x1000;
+        let probe = Arc::new(Barrier::new(2));
+        let engine = engine(Some(probe.clone()));
+        publish(&engine, base);
+        engine.invalidate_guest_range(base, base + 6);
+        let writer = engine.new_thread(TestFrontend);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                probe.wait();
+                let unlocked = engine
+                    .smc_tracker
+                    .as_ref()
+                    .is_some_and(|tracker| tracker.try_lock().is_some());
+                probe.wait();
+                assert!(!unlocked);
+                publish(&engine, base);
+            });
+            assert!(writer.resolve_write_fault(base + 0x808, || panic!("unexpected wait")));
+        });
+        assert!(writer.code_write_retry_pending());
+        assert!(engine.has_smc_write_guard(base));
+    }
+
+    #[test]
+    fn stale_writable_records_do_not_hide_readonly_guard_or_unmapped_faults() {
+        let base = BASE + 0x2000;
+        let engine = engine(None);
+        let writer = engine.new_thread(TestFrontend);
+        publish(&engine, base);
+        assert!(writer.resolve_write_fault(base, || panic!("unexpected wait")));
+        writer.pending_code_write().complete_instruction_retry();
+        for physical in [RX, GUARD, 0] {
+            page(base).store(physical, Ordering::Release);
+            assert!(!writer.resolve_write_fault(base, || panic!("unexpected wait")));
+            assert!(!writer.code_write_retry_pending());
+        }
+        engine.invalidate_all();
+        for physical in [RX, GUARD, 0] {
+            page(base).store(physical, Ordering::Release);
+            assert!(!writer.resolve_write_fault(base, || panic!("unexpected wait")));
+            assert!(!writer.code_write_retry_pending());
+        }
+    }
+
+    #[test]
+    fn only_pending_protects_wait_and_the_wait_is_bounded() {
+        let base = BASE + 0x3000;
+        let engine = engine(None);
+        let writer = engine.new_thread(TestFrontend);
+        publish(&engine, base);
+        assert!(engine.begin_memory_protect(base, base + 6).restored);
+        page(base).store(RX, Ordering::Release);
+        let mut waits = 0;
+        assert!(!writer.resolve_write_fault(base, || waits += 1));
+        assert_eq!(waits, 64);
+        assert!(!writer.code_write_retry_pending());
+        assert!(writer.resolve_write_fault(base, || {
+            engine.end_memory_protect(base, base + 6, true);
+            engine.invalidate_guest_range_reusable(base, base + 6);
+            page(base).store(RWX, Ordering::Release);
+            publish(&engine, base);
+        }));
+        assert!(writer.code_write_retry_pending());
+        assert_eq!(page(base).load(Ordering::Acquire), RWX);
+    }
+
+    #[test]
+    fn native_retries_require_an_owned_guard_or_a_fresh_successful_restore() {
+        let base = BASE + 0x4000;
+        let engine = engine(None);
+        let mut last = 0;
+        assert!(!engine.handle_host_write_fault(base, &mut last, || panic!("unexpected wait")));
+        publish(&engine, base);
+        {
+            let _read = engine.cache.read_guard();
+            assert!(!engine.handle_host_write_fault(base, &mut last, || {}));
+        }
+        engine.with_smc_tracker(|_| {
+            assert!(!engine.handle_host_write_fault(base, &mut last, || {}));
+        });
+        for recompile in [false, true] {
+            publish(&engine, base);
+            let mut reader = Some(engine.cache.read_guard());
+            assert!(engine.handle_host_write_fault(base, &mut last, || {
+                drop(reader.take());
+                engine.invalidate_guest_range(base, base + 6);
+                if recompile {
+                    publish(&engine, base);
+                }
+            }));
+            assert!(reader.is_none());
+            assert_eq!(page(base).load(Ordering::Acquire), RWX);
+            assert!(!engine.handle_host_write_fault(base, &mut last, || {}));
+        }
+        publish(&engine, base);
+        engine.invalidate_guest_range(base, base + 6);
+        page(base).store(RX, Ordering::Release);
+        assert!(!engine.handle_host_write_fault(base, &mut last, || {}));
+        page(base).store(RWX, Ordering::Release);
+        assert!(engine.handle_host_write_fault(base, &mut last, || {}));
+        assert!(!engine.handle_host_write_fault(base, &mut last, || {}));
+        publish(&engine, base);
+        assert!(engine.handle_host_write_fault(base, &mut last, || {}));
+        engine.memory_protection_changed(base, base + 1);
+        assert!(!engine.handle_host_write_fault(base, &mut 0, || {}));
+    }
+
+    #[test]
+    fn concurrent_flush_publish_and_write_keep_the_data_page_writable() {
+        let base = BASE + 0x5000;
+        let engine = engine(None);
+        let start = Barrier::new(6);
+        publish(&engine, base);
+        thread::scope(|scope| {
+            for i in 0..3 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..256 {
+                        publish(&engine, base);
+                    }
+                });
+                let engine = &engine;
+                let start = &start;
+                scope.spawn(move || {
+                    let writer = engine.new_thread(TestFrontend);
+                    start.wait();
+                    for count in 1..=256 {
+                        assert!(writer.resolve_write_fault(base + 0x800 + i * 4, || panic!(
+                            "unexpected wait"
+                        )));
+                        assert!(writer.code_write_retry_pending());
+                        writer.pending_code_write().complete_instruction_retry();
+                        if count % 32 == 0 {
+                            engine.invalidate_guest_range(base, base + 6);
+                        }
+                    }
+                });
+            }
+        });
+        engine.invalidate_all();
+        assert_eq!(page(base).load(Ordering::Acquire), RWX);
+    }
+}

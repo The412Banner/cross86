@@ -3,9 +3,36 @@ use crate::backend::{Backend, CodeValidation, Frontend};
 use crate::block::{CompiledUnit, GuestRange};
 use crate::cache::{CacheKey, CachedUnit};
 use crate::engine::Engine;
+use crate::smc::{LockedSmcTracker, SmcTracker};
 use crate::telemetry::Cross86Telemetry;
 use alloc::{vec, vec::Vec};
 use core::sync::atomic::Ordering;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WriteFault {
+    Retry,
+    Pending,
+    Denied,
+}
+
+fn unregister_units(tracker: &mut SmcTracker, units: &[CachedUnit]) {
+    for cached in units {
+        tracker.unregister_block(cached.unit.primary_block().entry_addr());
+    }
+}
+
+fn open_detached_page(
+    tracker: &mut SmcTracker,
+    address: u64,
+    ranges: &[GuestRange],
+    units: &[CachedUnit],
+    writable: impl FnOnce() -> bool,
+) -> bool {
+    let guarded = tracker.is_write_guarded(address);
+    let opened = tracker.open_write_page(address, ranges, writable);
+    unregister_units(tracker, units);
+    opened || (guarded && tracker.restored_write(address).is_some())
+}
 
 impl<B, F> Engine<B, F>
 where
@@ -21,19 +48,21 @@ where
     }
 
     #[inline]
-    fn finish_retired_unit(&self, cached: &CachedUnit) {
-        let unit = &cached.unit;
-        if let Some(ref tracker) = self.smc_tracker {
+    pub(super) fn retire_cached_unit(&self, cached: &CachedUnit) {
+        self.detach_cached_unit(&cached.unit);
+        if let Some(tracker) = &self.smc_tracker {
             tracker
                 .lock()
-                .unregister_block(unit.primary_block().entry_addr());
+                .unregister_block(cached.unit.primary_block().entry_addr());
         }
     }
 
-    #[inline]
-    pub(super) fn retire_cached_unit(&self, cached: &CachedUnit) {
-        self.detach_cached_unit(&cached.unit);
-        self.finish_retired_unit(cached);
+    fn retire_smc_range(&self, units: &[CachedUnit], range: GuestRange) {
+        if let Some(tracker) = &self.smc_tracker {
+            let mut tracker = tracker.lock();
+            unregister_units(&mut tracker, units);
+            tracker.forget_code_range(range.start, range.end);
+        }
     }
 
     #[inline]
@@ -77,26 +106,19 @@ where
                 if !units.is_empty() {
                     self.invalidate_callret_stacks();
                 }
+                self.retire_smc_range(units, range);
             },
         );
         let removed = retired.len();
-        for unit in &retired {
-            self.finish_retired_unit(unit);
-        }
-        if let Some(ref tracker) = self.smc_tracker {
-            tracker.lock().forget_code_range(start, end);
-        }
         Cross86Telemetry.increment(&Cross86Telemetry.range_invalidate_requests);
         Cross86Telemetry.add(&Cross86Telemetry.range_invalidate_removed, removed);
         removed
     }
 
-    /// Invalidates a guest range while retaining byte-validated host code for reuse.
-    ///
-    /// This is intended for successful protection changes: the old translations
-    /// must be disconnected immediately, but the guest bytes often remain
-    /// unchanged and can safely reuse their host code after validation.
     pub fn invalidate_guest_range_reusable(&self, start: u64, end: u64) -> usize {
+        if start >= end {
+            return 0;
+        }
         let range = GuestRange { start, end };
         let (retired, (), generation) = self.cache.detach_selected_guest_ranges(
             || vec![range],
@@ -105,13 +127,11 @@ where
                 if units.iter().any(|unit| unit.unit.pushes_callret()) {
                     self.invalidate_callret_stacks();
                 }
+                self.retire_smc_range(units, range);
             },
         );
         let removed = retired.len();
         self.remember_retired_versions(retired, generation);
-        if let Some(ref tracker) = self.smc_tracker {
-            tracker.lock().forget_code_range(start, end);
-        }
         Cross86Telemetry.increment(&Cross86Telemetry.range_invalidate_requests);
         Cross86Telemetry.add(&Cross86Telemetry.range_invalidate_removed, removed);
         removed
@@ -159,7 +179,7 @@ where
         if start >= end {
             return crate::smc::MemoryProtectPrep::default();
         }
-        let (retired, (), generation) = self.cache.detach_selected_guest_ranges(
+        let (retired, prep, generation) = self.cache.detach_selected_guest_ranges(
             || {
                 tracker
                     .lock_for_guarded()
@@ -170,11 +190,12 @@ where
                 if units.iter().any(|unit| unit.unit.pushes_callret()) {
                     self.invalidate_callret_stacks();
                 }
+                let mut tracker = tracker.lock_for_write_fault();
+                let prep = tracker.restore_memory_protect(start, end);
+                unregister_units(&mut tracker, units);
+                prep
             },
         );
-        let prep = tracker
-            .lock_for_write_fault()
-            .restore_memory_protect(start, end);
         self.remember_retired_versions(retired, generation);
         prep
     }
@@ -182,9 +203,6 @@ where
     fn remember_retired_versions(&self, retired: Vec<CachedUnit>, generation: usize) {
         if retired.is_empty() {
             return;
-        }
-        for unit in &retired {
-            self.finish_retired_unit(unit);
         }
         let _cache_read = self.cache.read_guard();
         let mut reusable = self.reusable_code.lock();
@@ -223,50 +241,160 @@ where
 
     pub fn handle_smc_fault(&self, fault_addr: u64) -> Option<SmcFaultResult> {
         let tracker = self.smc_tracker.as_ref()?;
+        let (decision, result) = self.resolve_tracked_write(tracker, fault_addr, false);
+        (decision == WriteFault::Retry).then_some(result)
+    }
+
+    fn classify_write(&self, state: &SmcTracker, fault_addr: u64) -> WriteFault {
+        if self.frontend.is_writable_memory(fault_addr) {
+            WriteFault::Retry
+        } else if state.memory_protect_pending(fault_addr) {
+            WriteFault::Pending
+        } else {
+            WriteFault::Denied
+        }
+    }
+
+    pub(super) fn resolve_write_fault(&self, fault_addr: u64) -> WriteFault {
+        let Some(tracker) = &self.smc_tracker else {
+            return WriteFault::Denied;
+        };
+        {
+            let state = tracker.lock();
+            if !state.tracks_write(fault_addr) || state.memory_protect_pending(fault_addr) {
+                return self.classify_write(&state, fault_addr);
+            }
+        }
+        self.resolve_tracked_write(tracker, fault_addr, true).0
+    }
+
+    fn resolve_tracked_write(
+        &self,
+        tracker: &LockedSmcTracker,
+        fault_addr: u64,
+        allow_stale: bool,
+    ) -> (WriteFault, SmcFaultResult) {
         self.invalidate_smc_fault_and_then(
+            tracker,
             || tracker.lock().write_fault_ranges(fault_addr),
-            |ranges| {
-                tracker
-                    .lock_for_write_fault()
-                    .open_write_page(fault_addr, ranges)
+            |state, ranges, units| {
+                if !state.tracks_write(fault_addr) || state.memory_protect_pending(fault_addr) {
+                    unregister_units(state, units);
+                    return if allow_stale {
+                        self.classify_write(state, fault_addr)
+                    } else {
+                        WriteFault::Denied
+                    };
+                }
+                if open_detached_page(state, fault_addr, ranges, units, || {
+                    self.frontend.is_writable_memory(fault_addr)
+                }) {
+                    WriteFault::Retry
+                } else {
+                    WriteFault::Denied
+                }
             },
         )
+    }
+
+    pub fn handle_host_write_fault(
+        &self,
+        fault_addr: u64,
+        last_restore: &mut u64,
+        mut wait: impl FnMut(),
+    ) -> bool {
+        let Some(tracker) = &self.smc_tracker else {
+            return false;
+        };
+        for attempt in 0..=64 {
+            if attempt != 0 {
+                wait();
+            }
+            let Some(state) = tracker.try_lock() else {
+                continue;
+            };
+            if !state.is_write_guarded(fault_addr) {
+                let Some(sequence) = state.restored_write(fault_addr) else {
+                    return false;
+                };
+                if sequence == *last_restore || !self.frontend.is_writable_memory(fault_addr) {
+                    return false;
+                }
+                *last_restore = sequence;
+                return true;
+            }
+            drop(state);
+            let handled = self.cache.try_detach_guest_ranges(
+                || {
+                    let state = tracker.try_lock_for_write_fault()?;
+                    if !state.is_write_guarded(fault_addr) {
+                        return None;
+                    }
+                    let ranges = state.write_fault_ranges(fault_addr);
+                    Some((state, ranges))
+                },
+                |mut state, ranges, units| {
+                    for unit in units {
+                        self.detach_cached_unit(&unit.unit);
+                    }
+                    if units.iter().any(|unit| unit.unit.pushes_callret()) {
+                        self.invalidate_callret_stacks();
+                    }
+                    let opened =
+                        open_detached_page(&mut state, fault_addr, ranges, units, || false);
+                    if opened && let Some(sequence) = state.restored_write(fault_addr) {
+                        *last_restore = sequence;
+                    }
+                    opened
+                },
+            );
+            if let Some(handled) = handled {
+                return handled;
+            }
+        }
+        false
     }
 
     pub fn guard_code_write_fault(&self, fault_addr: u64) -> Option<SmcFaultResult> {
         let tracker = self.smc_tracker.as_ref()?;
-        self.invalidate_smc_fault_and_then(
+        let (guarded, result) = self.invalidate_smc_fault_and_then(
+            tracker,
             || tracker.lock().code_write_fault_ranges(fault_addr),
-            |ranges| {
-                tracker
-                    .lock_for_guarded()
-                    .guard_code_page(fault_addr, ranges)
+            |state, ranges, units| {
+                let guarded = state.guard_code_page(fault_addr, ranges);
+                unregister_units(state, units);
+                guarded
             },
-        )
+        );
+        guarded.then_some(result)
     }
 
-    fn invalidate_smc_fault_and_then(
+    fn invalidate_smc_fault_and_then<R>(
         &self,
-        select_ranges: impl FnOnce() -> Vec<crate::block::GuestRange>,
-        transition: impl FnOnce(&[crate::block::GuestRange]) -> bool,
-    ) -> Option<SmcFaultResult> {
-        let (retired, handled, generation) = self.cache.detach_selected_guest_ranges(
+        tracker: &LockedSmcTracker,
+        select_ranges: impl FnOnce() -> Vec<GuestRange>,
+        transition: impl FnOnce(&mut SmcTracker, &[GuestRange], &[CachedUnit]) -> R,
+    ) -> (R, SmcFaultResult) {
+        let (retired, decision, generation) = self.cache.detach_selected_guest_ranges(
             select_ranges,
             |unit| self.detach_cached_unit(unit),
             |ranges, units| {
                 if units.iter().any(|unit| unit.unit.pushes_callret()) {
                     self.invalidate_callret_stacks();
                 }
-                transition(ranges)
+                transition(&mut tracker.lock_for_write_fault(), ranges, units)
             },
         );
         let removed = retired.len();
         Cross86Telemetry.increment(&Cross86Telemetry.smc_events);
         Cross86Telemetry.add(&Cross86Telemetry.smc_removed, removed);
         self.remember_retired_versions(retired, generation);
-        handled.then_some(SmcFaultResult {
-            invalidated: removed,
-        })
+        (
+            decision,
+            SmcFaultResult {
+                invalidated: removed,
+            },
+        )
     }
 
     pub(super) fn reuse_smc_code(
@@ -306,7 +434,7 @@ where
                         tracker.register_block(
                             &self.frontend,
                             primary.entry_addr(),
-                            &*unit.covered_ranges(),
+                            &unit.covered_ranges(),
                         );
                     }
                 },
@@ -318,22 +446,20 @@ where
         let Some(tracker) = self.smc_tracker.as_ref() else {
             return false;
         };
-        let ranges = tracker.lock().code_mismatch_ranges(guest_rip);
-        if ranges.is_empty() {
-            return false;
-        }
-
-        let (retired, (), generation) = self.cache.detach_selected_guest_ranges(
-            || ranges,
+        let (retired, matched, generation) = self.cache.detach_selected_guest_ranges(
+            || tracker.lock().code_mismatch_ranges(guest_rip),
             |unit| self.detach_cached_unit(unit),
-            |_, units| {
-                // Call/return stacks hold host return targets only inside units
-                // whose calls push them.
+            |ranges, units| {
                 if units.iter().any(|unit| unit.unit.pushes_callret()) {
                     self.invalidate_callret_stacks();
                 }
+                unregister_units(&mut tracker.lock(), units);
+                !ranges.is_empty()
             },
         );
+        if !matched {
+            return false;
+        }
         let removed = retired.len();
         Cross86Telemetry.increment(&Cross86Telemetry.code_mismatch_events);
         Cross86Telemetry.add(&Cross86Telemetry.code_mismatch_removed, removed);

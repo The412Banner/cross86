@@ -29,10 +29,6 @@ use crate::memory_events::ThreadEvents;
 use crate::ntdll;
 use crate::process::{self, Backend};
 
-/// Yields a write fault waits for a concurrent SMC transition before the
-/// guest sees it.
-const STALE_WRITE_FAULT_RETRIES: u32 = 64;
-
 #[derive(Debug)]
 pub struct Arm64EcThread {
     entry_targets: EntryTargetCache,
@@ -169,6 +165,7 @@ impl EntryTargetCache {
 }
 
 pub struct ThreadState {
+    pub(crate) last_smc_restore: u64,
     runner: Option<JitThread>,
     pub context: GuestContext,
     pub(crate) wine_syscall_resume: Option<(u64, u64)>,
@@ -186,6 +183,7 @@ impl ThreadState {
         context.runtime.cpuid_table_ptr = &process.cpuid as *const CpuidTable as u64;
         context.backend.xcr0 = process.cpuid.xgetbv_xcr0();
         Self {
+            last_smc_restore: 0,
             // Defer callret-stack VM allocation, ReturnTargetCache heap
             // allocation, and Engine lock registration until first translated
             // entry. ThreadInit runs under Wine's loader_section before
@@ -408,24 +406,6 @@ impl ThreadState {
             .import_redirected_continue(&mut self.context)
     }
 
-    /// Another thread can hold a guest-writable page read-only for a moment
-    /// while it changes the page's SMC state. Wait for that to settle before
-    /// treating the fault as the guest's.
-    fn settle_write_fault(&self, fault_addr: u64) -> bool {
-        for _ in 0..STALE_WRITE_FAULT_RETRIES {
-            ntdll::delay(0);
-            if self
-                .runner
-                .as_ref()
-                .is_some_and(|runner| runner.handle_smc_fault(fault_addr))
-                || ntdll::is_writable_memory(fault_addr)
-            {
-                return true;
-            }
-        }
-        false
-    }
-
     fn break_to_native(&self, target: u64) -> ControlFlow<DispatchTarget> {
         crate::perf_map::log_execution_break(target, &self.context);
         ControlFlow::Break(DispatchTarget::native(target))
@@ -617,14 +597,8 @@ impl ThreadState {
             Some(ExitTag::WriteFault) => {
                 let handled = {
                     let _callbacks = unsafe { CallbackGuard::enter() };
-                    // Retiring a page's last block restores write access and
-                    // can win the race with this fault, which is then stale.
-                    Self::ensure_runner(&mut self.runner).handle_smc_fault(result.exit_record.arg0)
-                        || ntdll::is_writable_memory(result.exit_record.arg0)
-                        || (Self::ensure_runner(&mut self.runner)
-                            .shared()
-                            .smc_protect_pending(result.exit_record.arg0)
-                            && self.settle_write_fault(result.exit_record.arg0))
+                    Self::ensure_runner(&mut self.runner)
+                        .resolve_write_fault(result.exit_record.arg0, || ntdll::delay(0))
                 };
                 if handled {
                     self.context.runtime.fault = runtime::fault::SynchronousFault::default();

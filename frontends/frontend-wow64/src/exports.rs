@@ -478,6 +478,7 @@ fn retire_mapping(start: u64, end: u64) {
     crate::memory::invalidate_code_range_cache(Some((start, end)));
     crate::memory::remove_read_only(start, end);
     if let Some(process) = process::get() {
+        process.engine.memory_protection_changed(start, end);
         process.engine.invalidate_guest_range(start, end);
     }
 }

@@ -419,6 +419,11 @@ pub extern "system" fn NotifyMemoryFree(
     if let Some(Some(pending)) = pending
         && status == STATUS_SUCCESS
     {
+        if let Some(process) = process::get() {
+            process
+                .engine
+                .memory_protection_changed(pending.start, pending.end);
+        }
         update_cached_metadata(Some(pending), MetadataUpdateKind::Remove);
         record_invalidation(
             &Cross86Telemetry.arm64ec_free_requests,
@@ -561,6 +566,11 @@ pub extern "system" fn NotifyUnmapViewOfSection(address: *mut c_void, after: i32
         if status == STATUS_SUCCESS {
             crate::syscall_fastpath::invalidate();
             if let Some(Some(pending)) = pending {
+                if let Some(process) = process::get() {
+                    process
+                        .engine
+                        .memory_protection_changed(pending.start, pending.end);
+                }
                 update_cached_metadata(Some(pending), MetadataUpdateKind::Remove);
                 let _ = invalidate_range(Some(pending));
             }

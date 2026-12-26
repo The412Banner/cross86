@@ -1,13 +1,11 @@
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+const INVALIDATING: usize = 1 << (usize::BITS - 1);
+
 #[derive(Debug, Default)]
 pub(super) struct CacheInvalidationLock {
-    // Block-cache reads are much hotter than SMC invalidation. Keep the read
-    // side to a pair of atomics, while invalidation blocks new readers and
-    // waits for active readers to leave before mutating cache indexes in place.
-    invalidating: AtomicUsize,
-    readers: AtomicUsize,
+    state: AtomicUsize,
     generation: AtomicUsize,
 }
 
@@ -16,17 +14,15 @@ impl CacheInvalidationLock {
     #[inline]
     pub(super) fn read(&self) -> CacheReadGuard<'_> {
         loop {
-            while self.invalidating.load(Ordering::Acquire) != 0 {
-                spin_loop();
-            }
-            self.readers.fetch_add(1, Ordering::Acquire);
-            if self.invalidating.load(Ordering::Acquire) == 0 {
+            if self.state.fetch_add(1, Ordering::Acquire) & INVALIDATING == 0 {
                 return CacheReadGuard {
                     invalidation_lock: self,
                 };
             }
-            self.readers.fetch_sub(1, Ordering::Release);
-            spin_loop();
+            self.state.fetch_sub(1, Ordering::Release);
+            while self.state.load(Ordering::Relaxed) & INVALIDATING != 0 {
+                spin_loop();
+            }
         }
     }
 
@@ -41,20 +37,29 @@ impl CacheInvalidationLock {
         self.generation.fetch_add(1, Ordering::Release);
     }
 
+    pub(super) fn try_invalidation(&self) -> Option<CacheInvalidationGuard<'_>> {
+        self.state
+            .compare_exchange(0, INVALIDATING, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        Some(CacheInvalidationGuard {
+            invalidation_lock: self,
+            advance: false,
+        })
+    }
+
     #[must_use]
     pub(super) fn invalidation(&self) -> CacheInvalidationGuard<'_> {
-        while self
-            .invalidating
-            .compare_exchange_weak(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            spin_loop();
+        while self.state.fetch_or(INVALIDATING, Ordering::Acquire) & INVALIDATING != 0 {
+            while self.state.load(Ordering::Relaxed) & INVALIDATING != 0 {
+                spin_loop();
+            }
         }
-        while self.readers.load(Ordering::Acquire) != 0 {
+        while self.state.load(Ordering::Acquire) != INVALIDATING {
             spin_loop();
         }
         CacheInvalidationGuard {
             invalidation_lock: self,
+            advance: true,
         }
     }
 }
@@ -66,22 +71,23 @@ pub(crate) struct CacheReadGuard<'a> {
 impl Drop for CacheReadGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.invalidation_lock
-            .readers
-            .fetch_sub(1, Ordering::Release);
+        self.invalidation_lock.state.fetch_sub(1, Ordering::Release);
     }
 }
 
 pub(super) struct CacheInvalidationGuard<'a> {
     invalidation_lock: &'a CacheInvalidationLock,
+    pub(super) advance: bool,
 }
 
 impl Drop for CacheInvalidationGuard<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.invalidation_lock.advance_generation();
+        if self.advance {
+            self.invalidation_lock.advance_generation();
+        }
         self.invalidation_lock
-            .invalidating
-            .store(0, Ordering::Release);
+            .state
+            .fetch_and(!INVALIDATING, Ordering::Release);
     }
 }

@@ -1,4 +1,4 @@
-use runtime::memory::SmcTracker;
+use runtime::memory::{SmcPageProtection, SmcTracker};
 
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;
@@ -21,6 +21,43 @@ pub fn write_guard(protection: u32) -> Option<u32> {
         _ => return None,
     };
     Some((protection & !0xff) | access)
+}
+
+fn change_protection(
+    expected: u32,
+    desired: u32,
+    query: impl Fn() -> Option<u32>,
+    protect: impl Fn(u32) -> Option<u32>,
+) -> bool {
+    let Some(previous) = protect(desired) else {
+        return false;
+    };
+    if previous == expected {
+        return true;
+    }
+    if previous != desired && query() == Some(desired) {
+        let _ = protect(previous);
+    }
+    false
+}
+
+pub fn protect_smc_page(
+    query: impl Fn() -> Option<u32>,
+    protect: impl Fn(u32) -> Option<u32>,
+) -> Option<SmcPageProtection> {
+    let original = query()?;
+    let guarded = write_guard(original)?;
+    change_protection(original, guarded, query, protect)
+        .then_some(SmcPageProtection { original, guarded })
+}
+
+pub fn restore_smc_page(
+    protection: SmcPageProtection,
+    query: impl Fn() -> Option<u32>,
+    protect: impl Fn(u32) -> Option<u32>,
+) -> bool {
+    query() == Some(protection.guarded)
+        && change_protection(protection.guarded, protection.original, query, protect)
 }
 
 pub struct Region {
@@ -138,6 +175,36 @@ pub fn executable_extent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn competing_protection_changes_never_become_owned_guards_or_restores() {
+        use core::cell::Cell;
+
+        let live = Cell::new(0x40);
+        let query = || Some(live.get());
+        let protect = |value| Some(live.replace(value));
+        let guard = protect_smc_page(query, protect).unwrap_or_else(|| panic!("guard failed"));
+        assert_eq!(live.get(), 0x20);
+        assert!(restore_smc_page(guard, query, protect));
+        assert_eq!(live.get(), 0x40);
+        let intercepted = |value| {
+            if value == 0x20 {
+                live.set(0x102);
+            }
+            protect(value)
+        };
+        assert!(protect_smc_page(query, intercepted).is_none());
+        assert_eq!(live.get(), 0x102);
+        assert!(protect_smc_page(query, protect).is_none());
+        live.set(0x20);
+        assert!(!restore_smc_page(guard, query, |value| {
+            if value == 0x40 {
+                live.set(0x02);
+            }
+            protect(value)
+        }));
+        assert_eq!(live.get(), 0x02);
+    }
 
     #[test]
     fn allocation_notifications_distinguish_reservation_from_commit_and_reset() {

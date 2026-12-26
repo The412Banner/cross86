@@ -33,7 +33,6 @@ const TLS_CACHED_CALLRET: usize = 15;
 const TLS_THREAD_STATE: usize = 16;
 const TLS_THREAD_CONTROL: usize = 17;
 const TLS_ENTRY_CONTEXT: usize = 18;
-const STALE_WRITE_FAULT_RETRIES: u32 = 64;
 const GUEST_ACTIVE: u32 = 1;
 const PAUSE_REQUESTED: u32 = 2;
 const DEFER_UNIT: u32 = 4;
@@ -217,6 +216,7 @@ impl ThreadControl {
 }
 
 pub struct ThreadState {
+    pub(crate) last_smc_restore: u64,
     control: Arc<ThreadControl>,
     runner: JitThread,
     pub context: Box<GuestContext>,
@@ -241,6 +241,7 @@ impl ThreadState {
         context.backend.xcr0 = process.cpuid.xgetbv_xcr0();
         control.bind(&mut context.runtime.scratch.interrupt_doorbell);
         Self {
+            last_smc_restore: 0,
             control,
             runner,
             context,
@@ -316,16 +317,6 @@ impl ThreadState {
             target.seg_ds = u32::from(self.context.ds);
         }
         unsafe { store_floating_state(&mut self.context, buffer) };
-    }
-
-    fn settle_write_fault(&self, fault_addr: u64) -> bool {
-        for _ in 0..STALE_WRITE_FAULT_RETRIES {
-            ntdll::delay(0);
-            if self.runner.handle_smc_fault(fault_addr) || ntdll::is_writable_memory(fault_addr) {
-                return true;
-            }
-        }
-        false
     }
 
     pub fn simulate(&mut self, entry: *mut NativeContext) {
@@ -445,20 +436,10 @@ impl ThreadState {
             }
             Some(ExitTag::WriteFault) => {
                 self.context.runtime.exit = exit;
-                let handled = self.runner.handle_smc_fault(exit.arg0)
-                    || ntdll::is_writable_memory(exit.arg0)
-                    || (self.runner.shared().smc_protect_pending(exit.arg0)
-                        && self.settle_write_fault(exit.arg0));
-                if handled {
-                    if !self.runner.code_write_retry_pending() {
-                        let writable = process()
-                            .engine
-                            .query_memory_perms(exit.arg0)
-                            .is_ok_and(|perms| perms.contains(runtime::memory::MemoryPerms::WRITE));
-                        if writable {
-                            self.runner.pending_code_write().request_instruction_retry();
-                        }
-                    }
+                if self
+                    .runner
+                    .resolve_write_fault(exit.arg0, || ntdll::delay(0))
+                {
                     self.context.runtime.fault = Default::default();
                     self.host_exception = None;
                     return true;

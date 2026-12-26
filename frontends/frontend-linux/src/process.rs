@@ -1668,6 +1668,14 @@ impl Frontend for LinuxFrontend {
             .ok_or(FrontendMemoryError::Unmapped)
     }
 
+    fn is_writable_memory(&self, guest_addr: u64) -> bool {
+        self.process
+            .inner
+            .lock()
+            .memory
+            .is_writable_memory(guest_addr)
+    }
+
     fn smc_write_aliases(
         &self,
         range: runtime::memory::GuestRange,
