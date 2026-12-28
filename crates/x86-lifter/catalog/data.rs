@@ -1,8 +1,6 @@
 use iced_x86::{Code, Mnemonic, OpCodeOperandKind};
 
-use super::{
-    DescriptorTableSem, InstClass, LegacyAdjustSem, TimestampSem, X87LoadSem, operands::Operands,
-};
+use super::{DescriptorTableSem, InstClass, LegacyAdjustSem, X87LoadSem, operands::Operands};
 
 pub(super) fn classify(
     code: Code,
@@ -50,6 +48,9 @@ pub(super) fn classify(
         Code::Umonitor_r16 | Code::Umonitor_r32 | Code::Umonitor_r64 => return Some(Umonitor),
         Code::Umwait_r32 | Code::Umwait_r64 => return Some(Umwait),
         Code::Tpause_r32 | Code::Tpause_r64 => return Some(Tpause),
+        Code::Serialize if operands.count() == 0 => {
+            return Some(Fence(aarch64_ir::FenceKind::Serialize));
+        }
         _ => {}
     }
 
@@ -68,8 +69,8 @@ pub(super) fn classify(
             Nop
         }
         Mnemonic::Pause if operands.count() == 0 => ProcessorYield,
-        Mnemonic::Rdtsc => ReadTimestamp(TimestampSem::Counter),
-        Mnemonic::Rdtscp => ReadTimestamp(TimestampSem::CounterAux),
+        Mnemonic::Rdtsc => ReadTimestamp(aarch64_ir::TimestampOrder::Relaxed),
+        Mnemonic::Rdtscp => ReadTimestamp(aarch64_ir::TimestampOrder::PriorLoads),
         Mnemonic::Rdpid
             if operands.count() == 1 && matches!(operands.register(0), Some(32 | 64)) =>
         {

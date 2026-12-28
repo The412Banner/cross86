@@ -1,3 +1,4 @@
+#[cfg(all(target_arch = "aarch64", target_os = "windows"))]
 use core::arch::asm;
 use core::ffi::{c_char, c_void};
 use core::ptr;
@@ -5,7 +6,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use runtime::code::CodeHeapPlatform;
-use runtime::memory::{MemoryPerms, SmcPageProtection, SmcPlatform};
+use runtime::memory::{MemoryPerms, SmcPlatform};
 
 use crate::abi::{Handle, MemoryBasicInformation, NativeContext, NtStatus, Wow64Context};
 
@@ -64,13 +65,13 @@ struct ThreadBasicInformation {
 
 #[inline]
 pub fn current_teb() -> *mut u8 {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_os = "windows"))]
     unsafe {
         let teb: *mut u8;
         asm!("mov {teb}, x18", teb = out(reg) teb, options(nomem, nostack, preserves_flags));
         teb
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_os = "windows")))]
     {
         ptr::null_mut()
     }
@@ -281,16 +282,7 @@ pub fn protect(address: usize, size: usize, protection: u32) -> Result<u32, NtSt
             &mut old,
         )
     };
-    if status < 0 {
-        Err(status)
-    } else {
-        let start = address as u64;
-        let end = start.saturating_add(size as u64);
-        if start < end {
-            crate::memory::invalidate_permission_cache(Some((start, end)));
-        }
-        Ok(old)
-    }
+    if status < 0 { Err(status) } else { Ok(old) }
 }
 
 pub fn query(address: u64) -> Result<MemoryBasicInformation, NtStatus> {
@@ -310,8 +302,11 @@ pub fn query(address: u64) -> Result<MemoryBasicInformation, NtStatus> {
 }
 
 pub fn is_writable_memory(address: u64) -> bool {
-    crate::memory::cached_memory_perms(address)
-        .is_ok_and(|perms| perms.contains(MemoryPerms::WRITE))
+    address <= u64::from(u32::MAX)
+        && query(address).is_ok_and(|info| {
+            info.state == MEM_COMMIT
+                && crate::memory::memory_perms(info.protect).contains(MemoryPerms::WRITE)
+        })
 }
 
 pub fn delay(milliseconds: u32) {
@@ -384,17 +379,20 @@ pub unsafe fn continue_execution(context: *mut NativeContext) -> ! {
     }
 }
 
-pub fn current_cpu_area() -> Option<&'static mut Wow64Context> {
+pub fn current_cpu_area() -> Option<ptr::NonNull<Wow64Context>> {
     let mut area = ptr::null_mut();
     let status = unsafe { RtlWow64GetCurrentCpuArea(ptr::null_mut(), &mut area, ptr::null_mut()) };
-    (status >= 0).then(|| unsafe { &mut *area.cast::<Wow64Context>() })
+    if status < 0 {
+        return None;
+    }
+    ptr::NonNull::new(area.cast())
 }
 
-pub fn get_thread_context(thread: Handle, context: &mut Wow64Context) -> NtStatus {
+pub unsafe fn get_thread_context(thread: Handle, context: *mut Wow64Context) -> NtStatus {
     unsafe { RtlWow64GetThreadContext(thread, context) }
 }
 
-pub fn set_thread_context(thread: Handle, context: &Wow64Context) -> NtStatus {
+pub unsafe fn set_thread_context(thread: Handle, context: *const Wow64Context) -> NtStatus {
     unsafe { RtlWow64SetThreadContext(thread, context) }
 }
 
@@ -439,6 +437,8 @@ pub(crate) struct ThreadHandle(usize);
 impl ThreadHandle {
     pub(crate) fn current() -> Option<Self> {
         const SYNCHRONIZE: u32 = 0x0010_0000;
+        const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+        const THREAD_GET_CONTEXT: u32 = 0x0008;
         let mut handle = ptr::null_mut();
         let status = unsafe {
             NtDuplicateObject(
@@ -446,16 +446,36 @@ impl ThreadHandle {
                 CURRENT_THREAD,
                 CURRENT_PROCESS,
                 &mut handle,
-                SYNCHRONIZE,
+                SYNCHRONIZE | THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT,
                 0,
                 0,
             )
         };
-        (status >= 0 && !handle.is_null()).then_some(Self(handle as usize))
+        (status >= 0 && !handle.is_null()).then(|| Self(handle as usize))
+    }
+
+    pub(crate) fn raw(&self) -> Handle {
+        self.0 as Handle
     }
 
     pub(crate) fn has_exited(&self, timeout: i64) -> bool {
-        unsafe { NtWaitForSingleObject(self.0 as Handle, 0, &timeout) == 0 }
+        unsafe { NtWaitForSingleObject(self.raw(), 0, &timeout) == 0 }
+    }
+
+    pub(crate) fn confirm_suspended(&self) -> bool {
+        const CONTEXT_ARM64_CONTROL: u32 = 0x0040_0001;
+        let mut context: NativeContext = unsafe { core::mem::zeroed() };
+        windows_aarch64::threads::confirm_suspended(
+            || {
+                context.context_flags = CONTEXT_ARM64_CONTROL;
+                unsafe { NtGetContextThread(self.raw(), &mut context) }
+            },
+            || self.has_exited(-10_000),
+        )
+    }
+
+    pub(crate) fn resume(&self) {
+        unsafe { NtResumeThread(self.raw(), ptr::null_mut()) };
     }
 }
 
@@ -519,7 +539,7 @@ pub fn unix_call_dispatcher() -> Option<UnixCallDispatcher> {
         return None;
     }
     let symbol = unsafe {
-        RtlFindExportedRoutineByName(module, b"__wine_unix_call_dispatcher\0".as_ptr().cast())
+        RtlFindExportedRoutineByName(module, c"__wine_unix_call_dispatcher".as_ptr().cast())
     };
     if symbol.is_null() {
         return None;
@@ -544,20 +564,27 @@ pub fn code_heap_platform() -> CodeHeapPlatform {
     }
 }
 
+fn committed_protection(address: usize) -> Option<u32> {
+    let info = query(address as u64).ok()?;
+    (info.state == MEM_COMMIT).then_some(info.protect)
+}
+
 #[must_use]
 pub fn smc_platform() -> SmcPlatform {
     SmcPlatform {
         page_size: || 4096,
         protect_page: |address, size, _| {
-            let info = query(address as u64).ok()?;
-            let guarded = windows_aarch64::memory::write_guard(info.protect)?;
-            let original = protect(address, size, guarded).ok()?;
-            Some(SmcPageProtection { original, guarded })
+            windows_aarch64::memory::protect_smc_page(
+                || committed_protection(address),
+                |value| protect(address, size, value).ok(),
+            )
         },
         restore_page: |address, size, protection| {
-            query(address as u64)
-                .is_ok_and(|info| info.state == MEM_COMMIT && info.protect == protection.guarded)
-                && protect(address, size, protection.original).is_ok()
+            windows_aarch64::memory::restore_smc_page(
+                protection,
+                || committed_protection(address),
+                |value| protect(address, size, value).ok(),
+            )
         },
     }
 }
@@ -645,7 +672,7 @@ fn unicode_name_eq(name: &UnicodeString, expected: &[u8]) -> bool {
     expected.iter().enumerate().all(|(index, expected)| {
         let actual = unsafe { name.buffer.add(index).read() };
         actual <= u8::MAX as u16
-            && (actual as u8).to_ascii_lowercase() == expected.to_ascii_lowercase()
+            && (actual as u8).eq_ignore_ascii_case(expected)
     })
 }
 
@@ -726,6 +753,8 @@ unsafe extern "system" {
         return_length: *mut u32,
     ) -> NtStatus;
     fn NtSuspendThread(thread: Handle, previous_count: *mut u32) -> NtStatus;
+    fn NtResumeThread(thread: Handle, previous_count: *mut u32) -> NtStatus;
+    fn NtGetContextThread(thread: Handle, context: *mut NativeContext) -> NtStatus;
     fn NtDuplicateObject(
         source_process: Handle,
         source: Handle,

@@ -98,8 +98,8 @@ impl SimdCacheDescriptor {
 }
 
 const _: () = assert!(
-    SimdCacheDescriptor::HOST_MASK_SHIFT % 16 == 0
-        && SimdCacheDescriptor::GUEST_MASK_SHIFT % 16 == 0,
+    SimdCacheDescriptor::HOST_MASK_SHIFT.is_multiple_of(16)
+        && SimdCacheDescriptor::GUEST_MASK_SHIFT.is_multiple_of(16),
     "YMM remaps publish masks with aligned halfword stores"
 );
 

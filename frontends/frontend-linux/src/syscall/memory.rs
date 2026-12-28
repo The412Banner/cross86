@@ -379,7 +379,7 @@ impl MemorySyscalls for LinuxSyscallDispatcher {
         }
         let shared = sharing == MAP_SHARED;
         let offset = i64::try_from(offset).map_err(|_| ERRNO_EINVAL)?;
-        if (offset as u64) % self.process.host_page_size() != 0 {
+        if !(offset as u64).is_multiple_of(self.process.host_page_size()) {
             return Err(ERRNO_EINVAL);
         }
         if (offset as u64).checked_add(aligned_len).is_none() {
@@ -474,13 +474,12 @@ impl MemorySyscalls for LinuxSyscallDispatcher {
 
         match self.process.set_brk(new_end) {
             Ok(current) => {
-                if let Some(after) = self.process.brk_state() {
-                    if after.mapped_end != before.mapped_end {
+                if let Some(after) = self.process.brk_state()
+                    && after.mapped_end != before.mapped_end {
                         let start = before.mapped_end.min(after.mapped_end);
                         let end = before.mapped_end.max(after.mapped_end);
                         self.note_cache_range_if_executable(start, end);
                     }
-                }
                 Ok(BrkResult { current })
             }
             Err(_) => Ok(BrkResult {
@@ -629,7 +628,7 @@ impl LinuxSyscallDispatcher {
         }
 
         let page_size = self.process.host_page_size();
-        if guest_addr % page_size != 0 {
+        if !guest_addr.is_multiple_of(page_size) {
             return Err(ERRNO_EINVAL);
         }
 

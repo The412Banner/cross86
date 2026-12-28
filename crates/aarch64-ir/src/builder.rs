@@ -1066,10 +1066,10 @@ impl<'a> BlockBuilder<'a, Open> {
         let (Opcode::And, inst) = self.defining_instruction(value)? else {
             return None;
         };
-        if !self
+        if self
             .value_type(value)
             .and_then(Type::bit_width)
-            .is_some_and(|bits| bits >= 32)
+            .is_none_or(|bits| bits < 32)
         {
             return None;
         }
@@ -1391,6 +1391,9 @@ impl<'a> BlockBuilder<'a, Open> {
         }
         let mut hint = hints::OPCODE_HINTS[opcode as usize];
         match opcode {
+            Opcode::VectorConstant if aux == crate::VectorConstantKind::ReverseDwords.encode() => {
+                hint |= hints::REVERSE_DWORDS;
+            }
             Opcode::Immediate | Opcode::Add | Opcode::AddShift | Opcode::VectorExtend
                 if result_count == 1 =>
             {

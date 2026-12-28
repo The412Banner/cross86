@@ -224,8 +224,10 @@ pub(crate) fn restore_from_rt_sigreturn(
     let record = thread
         .take_signal_frame(cookie)
         .ok_or(SignalFrameError::InvalidFrame)?;
-    let mut restored = GuestContext::default();
-    restored.guest = record.saved_guest_state.clone();
+    let mut restored = GuestContext {
+        guest: record.saved_guest_state.clone(),
+        ..GuestContext::default()
+    };
     apply_ucontext(&mut restored, &ucontext);
     apply_fpstate(
         process,
@@ -233,8 +235,10 @@ pub(crate) fn restore_from_rt_sigreturn(
         ucontext.uc_mcontext.fpregs,
         GuestMode::X86_64,
     )?;
-    let mut saved_view = GuestContext::default();
-    saved_view.guest = record.saved_guest_state;
+    let saved_view = GuestContext {
+        guest: record.saved_guest_state,
+        ..GuestContext::default()
+    };
     let signal_mask = ucontext.uc_sigmask.val[0];
     thread.set_guest_signal_stack_active(record.saved_altstack_active);
     let resume_host =
@@ -267,8 +271,10 @@ pub(crate) fn restore_from_sigreturn32(
 
     let signal_mask = x86_sigmask_to_u64(&ucontext.uc_sigmask);
     thread.set_guest_signal_stack_active(frame.saved_altstack_active);
-    let mut restored = GuestContext::default();
-    restored.guest = frame.saved_guest_state.clone();
+    let mut restored = GuestContext {
+        guest: frame.saved_guest_state.clone(),
+        ..GuestContext::default()
+    };
     apply_ucontext32(&mut restored, &ucontext);
     apply_fpstate(
         process,
@@ -276,8 +282,10 @@ pub(crate) fn restore_from_sigreturn32(
         u64::from(ucontext.uc_mcontext.fpregs),
         GuestMode::X86,
     )?;
-    let mut saved_view = GuestContext::default();
-    saved_view.guest = frame.saved_guest_state;
+    let saved_view = GuestContext {
+        guest: frame.saved_guest_state,
+        ..GuestContext::default()
+    };
     let resume_host =
         frame.host_continuation != 0 && same_host_state(&restored, &saved_view);
     if resume_host {

@@ -503,7 +503,7 @@ mod tests {
         let mut immediates = alloc::vec::Vec::new();
         let meta_scalar =
             RecoveryScalar::immediate(meta.encode_u64(), aarch64_ir::Type::I64, &mut immediates)
-                .unwrap_or_else(|()| panic!("meta immediate must encode"));
+                .expect("meta immediate must encode");
         let recoveries = [
             CompiledRecoveryValue::new(0, StateSlot::X87Meta, meta_scalar),
             CompiledRecoveryValue::new(

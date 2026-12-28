@@ -38,6 +38,7 @@ pub struct SystemCpuInformation {
 }
 
 pub struct ProcessorInfo {
+    maximum_processors: u16,
     present_features: u64,
 }
 
@@ -111,7 +112,10 @@ impl ProcessorInfo {
             has(leaf7.ebx, 8),
         );
 
-        Self { present_features }
+        Self {
+            maximum_processors: ((leaf1.ebx >> 16) & 0xff).max(1) as u16,
+            present_features,
+        }
     }
 
     pub const fn is_present(&self, feature: u32) -> bool {
@@ -127,63 +131,46 @@ impl ProcessorInfo {
         info.architecture = PROCESSOR_ARCHITECTURE_AMD64;
         info.level = PROCESSOR_LEVEL;
         info.revision = PROCESSOR_REVISION;
+        info.maximum_processors = self.maximum_processors;
     }
 }
 
 pub fn host_features(is_wine: bool) -> HostFeatures {
-    let mut features = windows_aarch64::host_features()
+    let is_darwin_wine = is_wine && crate::ntdll::has_wine_unix_lib();
+    let mut features = windows_aarch64::host_features_with_wine_tuning(is_wine && !is_darwin_wine)
         | HostFeatures::AVX
         | HostFeatures::BMI1
         | HostFeatures::BMI2
         | HostFeatures::FMA3
         | HostFeatures::RDRAND;
-    let is_darwin_wine = is_wine && crate::ntdll::has_wine_unix_lib();
-    if is_darwin_wine {
-        if features.contains(HostFeatures::AFP) {
-            match crate::ntdll::probe_apple_afp() {
-                Some(probe) if probe.active != 0 => {
-                    let msg = alloc::format!(
-                        "ARM64EC Apple AFP active: rpres={} rt={:#x} sig=({:#x},{:#x})",
-                        u8::from(features.contains(HostFeatures::RPRES)),
-                        probe.fpcr_roundtrip,
-                        probe.fpcr_handler,
-                        probe.fpcr_after,
-                    );
-                    crate::ntdll::debug_print(&msg);
-                }
-                Some(probe) => {
-                    features.remove(HostFeatures::AFP);
-                    let msg = alloc::format!(
-                        "ARM64EC Apple AFP inactive: rt={:#x} sig=({:#x},{:#x})",
-                        probe.fpcr_roundtrip,
-                        probe.fpcr_handler,
-                        probe.fpcr_after,
-                    );
-                    crate::ntdll::debug_print(&msg);
-                }
-                None => {
-                    features.remove(HostFeatures::AFP);
-                }
+    if is_darwin_wine && features.contains(HostFeatures::AFP) {
+        match crate::ntdll::probe_apple_afp() {
+            Some(probe) if probe.active != 0 => {
+                let msg = alloc::format!(
+                    "ARM64EC Apple AFP active: rpres={} rt={:#x} sig=({:#x},{:#x})",
+                    u8::from(features.contains(HostFeatures::RPRES)),
+                    probe.fpcr_roundtrip,
+                    probe.fpcr_handler,
+                    probe.fpcr_after,
+                );
+                crate::ntdll::debug_print(&msg);
+            }
+            Some(probe) => {
+                features.remove(HostFeatures::AFP);
+                let msg = alloc::format!(
+                    "ARM64EC Apple AFP inactive: rt={:#x} sig=({:#x},{:#x})",
+                    probe.fpcr_roundtrip,
+                    probe.fpcr_handler,
+                    probe.fpcr_after,
+                );
+                crate::ntdll::debug_print(&msg);
+            }
+            None => {
+                features.remove(HostFeatures::AFP);
             }
         }
-        // Apple Silicon (implementer 0x61) is unaffected by Arm erratum 3877900
-        // (AVOID_LDAPUR) and does not expose Linux's /proc/cpuinfo.
-    } else if is_wine
-        && features.contains(HostFeatures::RCPC2)
-        && !windows_aarch64::has_el1_host_features()
-    {
-        // Hosts supporting the EL1 feature query ABI report real Apple Silicon /
-        // host capabilities directly; avoid falling back to Arm Cortex erratum
-        // 3877900 workarounds when /proc/cpuinfo is absent.
-        features |= wine_cpu_tuning().unwrap_or(HostFeatures::AVOID_LDAPUR);
     }
     features
-}
-
-fn wine_cpu_tuning() -> Option<HostFeatures> {
-    let path: alloc::vec::Vec<u16> = r"\??\unix\proc\cpuinfo".encode_utf16().collect();
-    let bytes = windows_aarch64::config::read_file(&path, 1024 * 1024).ok()??;
-    HostFeatures::cpu_tuning(core::str::from_utf8(&bytes).ok()?)
 }
 
 const fn has(value: u32, bit: u32) -> bool {
@@ -193,5 +180,30 @@ const fn has(value: u32, bit: u32) -> bool {
 fn set_present(features: &mut u64, feature: u32, present: bool) {
     if present {
         *features |= 1_u64 << feature;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use backend_aarch64::TscClock;
+
+    use super::*;
+
+    #[test]
+    fn update_sets_maximum_processors_from_leaf_1() {
+        for (cores, expected) in [(0, 1), (1, 1), (9, 9), (256, 255)] {
+            let cpuid = CpuidTable::new(HostFeatures::empty(), cores, TscClock::raw());
+            let mut info = SystemCpuInformation {
+                architecture: 0,
+                level: 0,
+                revision: 0,
+                maximum_processors: u16::MAX,
+                feature_bits: 0,
+            };
+            ProcessorInfo::from_cpuid(&cpuid).update(&mut info);
+            assert_eq!(info.maximum_processors, expected, "cores={cores}");
+            assert_eq!(info.level, 21);
+            assert_eq!(info.revision, 1);
+        }
     }
 }

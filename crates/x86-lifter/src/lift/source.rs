@@ -1,8 +1,8 @@
 use aarch64_ir::{GuestSource, SourceId};
 use iced_x86::{Code, FlowControl, Instruction};
 
-use crate::support::{instruction_class, is_next_ip_branch, validate_instruction_with_class};
-use crate::{InstClass, LiftError};
+use crate::support::{is_next_ip_branch, validate_instruction_with_class};
+use crate::{InstClass, LiftError, SoftwareInterruptAbi};
 
 use super::BlockBuilder;
 
@@ -13,8 +13,9 @@ pub(super) fn add(
     index: usize,
     count: usize,
     expected_ip: &mut u64,
+    abi: SoftwareInterruptAbi,
 ) -> Result<(SourceId, InstClass, bool), LiftError> {
-    add_with_options(block, instruction, index, count, expected_ip, false)
+    add_with_options(block, instruction, index, count, expected_ip, abi, false)
 }
 
 #[inline]
@@ -24,8 +25,9 @@ pub(super) fn add_inlined(
     index: usize,
     count: usize,
     expected_ip: &mut u64,
+    abi: SoftwareInterruptAbi,
 ) -> Result<(SourceId, InstClass, bool), LiftError> {
-    add_with_options(block, instruction, index, count, expected_ip, true)
+    add_with_options(block, instruction, index, count, expected_ip, abi, true)
 }
 
 #[inline]
@@ -35,6 +37,7 @@ fn add_with_options(
     index: usize,
     count: usize,
     expected_ip: &mut u64,
+    abi: SoftwareInterruptAbi,
     allow_conditional_branch: bool,
 ) -> Result<(SourceId, InstClass, bool), LiftError> {
     if instruction.code() == Code::INVALID || instruction.len() == 0 {
@@ -48,18 +51,18 @@ fn add_with_options(
             actual: instruction.ip(),
         });
     }
+    let flow = abi.flow_control(instruction);
     if index + 1 != count
-        && instruction.flow_control() != FlowControl::Next
+        && flow != FlowControl::Next
         && !is_next_ip_branch(instruction)
-        && !(allow_conditional_branch
-            && instruction.flow_control() == FlowControl::ConditionalBranch)
+        && !(allow_conditional_branch && flow == FlowControl::ConditionalBranch)
     {
         return Err(LiftError::NonTerminalControlFlow {
             ip: instruction.ip(),
             code: instruction.code(),
         });
     }
-    let class = instruction_class(instruction.code());
+    let class = abi.instruction_class(instruction);
     let Some(has_static_trap) = validate_instruction_with_class(instruction, class) else {
         return Err(LiftError::UnsupportedInstruction {
             ip: instruction.ip(),

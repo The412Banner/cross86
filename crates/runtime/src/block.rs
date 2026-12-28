@@ -788,6 +788,16 @@ pub struct CompiledUnit {
 
 const _: () = assert!(core::mem::size_of::<CompiledUnit>() == 96);
 
+pub(crate) type RawUnitParts = (
+    CompiledBlock,
+    Option<Box<[CompiledBlock]>>,
+    u32,
+    bool,
+    Option<Box<[GuestRange]>>,
+    Option<CodeVersion>,
+    Option<MappedCodeOwnership>,
+);
+
 impl CompiledUnit {
     #[must_use]
     #[inline]
@@ -857,17 +867,7 @@ impl CompiledUnit {
         }
     }
 
-    pub(crate) fn into_raw_parts(
-        self,
-    ) -> (
-        CompiledBlock,
-        Option<Box<[CompiledBlock]>>,
-        u32,
-        bool,
-        Option<Box<[GuestRange]>>,
-        Option<CodeVersion>,
-        Option<MappedCodeOwnership>,
-    ) {
+    pub(crate) fn into_raw_parts(self) -> RawUnitParts {
         let entries = match self.entries {
             UnitEntries::PrimaryOnly => None,
             UnitEntries::Multiple(entries) => Some(entries),

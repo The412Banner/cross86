@@ -135,7 +135,7 @@ impl SizeClassCache {
         }
         if size <= LINEAR_CACHE_CLASSES * CACHE_ALIGN {
             return if layout.align() <= CACHE_ALIGN {
-                Some((size + CACHE_ALIGN - 1) / CACHE_ALIGN - 1)
+                Some(size.div_ceil(CACHE_ALIGN) - 1)
             } else {
                 None
             };

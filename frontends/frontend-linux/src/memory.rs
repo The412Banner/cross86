@@ -373,8 +373,7 @@ impl GuestMemoryMap {
                     None,
                 ),
             };
-            let mut residency = Vec::new();
-            residency.resize(page_count, 0);
+            let mut residency = alloc::vec![0; page_count];
             if let Err(errno) =
                 hostcalls::mincore(host as *mut core::ffi::c_void, len, residency.as_mut_ptr())
             {
@@ -503,6 +502,22 @@ impl GuestMemoryMap {
     #[must_use]
     pub fn perms_at(&self, guest_addr: u64) -> Option<MappingPerms> {
         self.find_region(guest_addr).map(|region| region.perms)
+    }
+
+    pub(crate) fn is_writable_memory(&self, guest_addr: u64) -> bool {
+        if !self
+            .perms_at(guest_addr)
+            .is_some_and(|perms| perms.contains(MappingPerms::WRITE))
+        {
+            return false;
+        }
+        let Some(host) = self.host_address_for_guest(guest_addr) else {
+            return false;
+        };
+        read_proc_self_maps().is_ok_and(|maps| {
+            maps.iter()
+                .any(|region| (region.start..region.end).contains(&host) && region.perms.write)
+        })
     }
 
     #[must_use]
@@ -677,8 +692,8 @@ impl GuestMemoryMap {
     }
 
     fn untrack_shared_exec(&mut self, region: &MemoryRegion) {
-        if let Some((identity, range)) = Self::shared_exec_file_range(region) {
-            if let Some(ranges) = self.shared_exec_ranges.get_mut(&identity) {
+        if let Some((identity, range)) = Self::shared_exec_file_range(region)
+            && let Some(ranges) = self.shared_exec_ranges.get_mut(&identity) {
                 if let Some(pos) = ranges.iter().position(|&candidate| candidate == range) {
                     ranges.swap_remove(pos);
                 }
@@ -686,9 +701,8 @@ impl GuestMemoryMap {
                     self.shared_exec_ranges.remove(&identity);
                 }
             }
-        }
-        if let Some((identity, entry)) = Self::shared_write_file_range(region) {
-            if let Some(entries) = self.shared_write_regions.get_mut(&identity) {
+        if let Some((identity, entry)) = Self::shared_write_file_range(region)
+            && let Some(entries) = self.shared_write_regions.get_mut(&identity) {
                 if let Some(pos) = entries
                     .iter()
                     .position(|candidate| candidate.guest_start == entry.guest_start)
@@ -699,7 +713,6 @@ impl GuestMemoryMap {
                     self.shared_write_regions.remove(&identity);
                 }
             }
-        }
     }
 
     fn insert_indexed(&mut self, guest_start: u64, region: MemoryRegion) {
@@ -2141,11 +2154,10 @@ impl GuestMemoryMap {
 
     fn overlapping_regions(&self, guest_start: u64, guest_end: u64) -> Vec<MemoryRegion> {
         let mut overlaps = Vec::new();
-        if let Some((_, prev)) = self.regions.range(..=guest_start).next_back() {
-            if prev.guest_start < guest_start && prev.guest_end() > guest_start {
+        if let Some((_, prev)) = self.regions.range(..=guest_start).next_back()
+            && prev.guest_start < guest_start && prev.guest_end() > guest_start {
                 overlaps.push(prev.clone());
             }
-        }
         for (_, region) in self.regions.range(guest_start..guest_end) {
             if region.guest_start < guest_end {
                 overlaps.push(region.clone());
@@ -2259,12 +2271,11 @@ impl GuestMemoryMap {
                 .checked_add(guest_len)
                 .ok_or(MemoryOpError::AddressOverflow)?;
 
-            if let Some((_, region)) = self.regions.range(..candidate_end).next_back() {
-                if region.guest_end() > candidate {
+            if let Some((_, region)) = self.regions.range(..candidate_end).next_back()
+                && region.guest_end() > candidate {
                     high = region.guest_start;
                     continue;
                 }
-            }
 
             if self.host_range_is_free(candidate, guest_len)? {
                 return Ok(candidate);
@@ -2304,15 +2315,14 @@ impl GuestMemoryMap {
                 .checked_add(guest_len)
                 .ok_or(MemoryOpError::AddressOverflow)?;
 
-            if let Some((_, region)) = self.regions.range(..candidate_end).next_back() {
-                if region.guest_end() > candidate {
+            if let Some((_, region)) = self.regions.range(..candidate_end).next_back()
+                && region.guest_end() > candidate {
                     high = region.guest_start;
                     continue;
                 }
-            }
 
             if let Some(blocker_start) =
-                self.host_blocker_start(candidate, candidate_end, &host_maps)
+                self.host_blocker_start(candidate, candidate_end, host_maps)
             {
                 high = blocker_start;
                 continue;
@@ -2386,8 +2396,7 @@ impl GuestMemoryMap {
             && guest_len >= THP_PMD_BYTES
             && self.page_size < THP_PMD_BYTES
             && THP_PMD_BYTES.is_multiple_of(self.page_size)
-        {
-            if let Ok(addr) = self.find_free_guest_range_aligned(
+            && let Ok(addr) = self.find_free_guest_range_aligned(
                 search_start,
                 guest_len,
                 limit,
@@ -2395,14 +2404,13 @@ impl GuestMemoryMap {
             ) {
                 return Ok(addr);
             }
-        }
         self.find_free_guest_range_aligned(search_start, guest_len, limit, self.page_size)
     }
 
     fn range_is_private_rw_anonymous(&self, start: u64, end: u64) -> bool {
         let mut cursor = start;
-        if let Some((_, region)) = self.regions.range(..=cursor).next_back() {
-            if region.guest_end() > cursor {
+        if let Some((_, region)) = self.regions.range(..=cursor).next_back()
+            && region.guest_end() > cursor {
                 if region.shared
                     || region.fd.is_some()
                     || region.perms != (MappingPerms::READ | MappingPerms::WRITE)
@@ -2411,7 +2419,6 @@ impl GuestMemoryMap {
                 }
                 cursor = region.guest_end();
             }
-        }
         while cursor < end {
             let Some((_, region)) = self.regions.range(cursor..).next() else {
                 return false;
@@ -2527,19 +2534,17 @@ impl GuestMemoryMap {
                 )));
             }
 
-            if let Some((_, prev)) = self.regions.range(..=candidate).next_back() {
-                if prev.guest_end() > candidate {
+            if let Some((_, prev)) = self.regions.range(..=candidate).next_back()
+                && prev.guest_end() > candidate {
                     candidate = align_up(prev.guest_end(), align)?;
                     continue;
                 }
-            }
 
-            if let Some((_, next)) = self.regions.range(candidate..).next() {
-                if next.guest_start < candidate_end {
+            if let Some((_, next)) = self.regions.range(candidate..).next()
+                && next.guest_start < candidate_end {
                     candidate = align_up(next.guest_end(), align)?;
                     continue;
                 }
-            }
 
             if self.host_range_is_free(candidate, guest_len)? {
                 return Ok(candidate);
@@ -2586,17 +2591,15 @@ impl GuestMemoryMap {
             return Ok(false);
         }
 
-        if let Some((_, prev)) = self.regions.range(..=guest_start).next_back() {
-            if prev.guest_end() > guest_start {
+        if let Some((_, prev)) = self.regions.range(..=guest_start).next_back()
+            && prev.guest_end() > guest_start {
                 return Ok(false);
             }
-        }
 
-        if let Some((_, next)) = self.regions.range(guest_start..guest_end).next() {
-            if next.guest_start < guest_end {
+        if let Some((_, next)) = self.regions.range(guest_start..guest_end).next()
+            && next.guest_start < guest_end {
                 return Ok(false);
             }
-        }
 
         match self.map_host_range_at_guest(
             guest_start,
@@ -2687,8 +2690,8 @@ impl GuestMemoryMap {
         let guest_start = region.guest_start;
         let guest_end = region.guest_end();
 
-        if let Some((_, prev)) = self.regions.range(..=guest_start).next_back() {
-            if prev.guest_end() > guest_start {
+        if let Some((_, prev)) = self.regions.range(..=guest_start).next_back()
+            && prev.guest_end() > guest_start {
                 return Err(MemoryMapError {
                     guest_start,
                     guest_end,
@@ -2696,10 +2699,9 @@ impl GuestMemoryMap {
                     conflict_end: prev.guest_end(),
                 });
             }
-        }
 
-        if let Some((_, next)) = self.regions.range(guest_start..).next() {
-            if next.guest_start < guest_end {
+        if let Some((_, next)) = self.regions.range(guest_start..).next()
+            && next.guest_start < guest_end {
                 return Err(MemoryMapError {
                     guest_start,
                     guest_end,
@@ -2707,7 +2709,6 @@ impl GuestMemoryMap {
                     conflict_end: next.guest_end(),
                 });
             }
-        }
 
         self.insert_indexed(guest_start, region);
         self.finish_memory_transaction(MM_STAGE_INSERT_REGION);

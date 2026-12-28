@@ -1,4 +1,4 @@
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use hashbrown::HashMap;
@@ -142,7 +142,14 @@ impl LockedSmcTracker {
     #[must_use]
     #[inline]
     pub(crate) fn lock(&self) -> LockedSmcTrackerGuard<'_> {
-        let guard = self.tracker.0.lock();
+        self.wrap(self.tracker.0.lock())
+    }
+
+    pub(crate) fn try_lock(&self) -> Option<LockedSmcTrackerGuard<'_>> {
+        Some(self.wrap(self.tracker.0.try_lock()?))
+    }
+
+    fn wrap<'a>(&'a self, guard: SpinMutexGuard<'a, SmcTracker>) -> LockedSmcTrackerGuard<'a> {
         let entry_writing = guard.writing_count;
         let entry_guarded = guard.validation_count();
         LockedSmcTrackerGuard {
@@ -161,17 +168,9 @@ impl LockedSmcTracker {
         self.non_stable_counts
             .0
             .fetch_add(SMC_GUARDED_ONE, Ordering::SeqCst);
-        let guard = self.tracker.0.lock();
-        let entry_writing = guard.writing_count;
-        let entry_guarded = guard.validation_count();
-        LockedSmcTrackerGuard {
-            guard,
-            counts: &self.non_stable_counts.0,
-            entry_writing,
-            entry_guarded,
-            active_writing: 0,
-            active_guarded: 1,
-        }
+        let mut guard = self.lock();
+        guard.active_guarded = 1;
+        guard
     }
 
     #[must_use]
@@ -180,17 +179,20 @@ impl LockedSmcTracker {
         self.non_stable_counts
             .0
             .fetch_add(SMC_WRITING_ONE | SMC_GUARDED_ONE, Ordering::SeqCst);
-        let guard = self.tracker.0.lock();
-        let entry_writing = guard.writing_count;
-        let entry_guarded = guard.validation_count();
-        LockedSmcTrackerGuard {
-            guard,
-            counts: &self.non_stable_counts.0,
-            entry_writing,
-            entry_guarded,
-            active_writing: 1,
-            active_guarded: 1,
-        }
+        let mut guard = self.lock();
+        guard.active_writing = 1;
+        guard.active_guarded = 1;
+        guard
+    }
+
+    pub(crate) fn try_lock_for_write_fault(&self) -> Option<LockedSmcTrackerGuard<'_>> {
+        let mut guard = self.try_lock()?;
+        self.non_stable_counts
+            .0
+            .fetch_add(SMC_WRITING_ONE | SMC_GUARDED_ONE, Ordering::SeqCst);
+        guard.active_writing = 1;
+        guard.active_guarded = 1;
+        Some(guard)
     }
 
     #[inline]
@@ -289,6 +291,8 @@ impl Drop for LockedSmcTrackerGuard<'_> {
 pub struct SmcTracker {
     page_shift: u32,
     pages: HashMap<u64, PageRecord>,
+    restored_pages: BTreeMap<u64, u64>,
+    restore_sequence: u64,
     pending_protects: Vec<GuestRange>,
     block_pages: HashMap<u64, BlockPages>,
     tracked_pages_by_code_page: HashMap<u64, Vec<u64>>,
@@ -309,6 +313,8 @@ impl SmcTracker {
         Self {
             page_shift,
             pages: HashMap::new(),
+            restored_pages: BTreeMap::new(),
+            restore_sequence: 0,
             pending_protects: Vec::new(),
             block_pages: HashMap::new(),
             tracked_pages_by_code_page: HashMap::new(),
@@ -523,8 +529,6 @@ impl SmcTracker {
         notify_non_stable: &mut impl FnMut(bool, bool),
     ) -> bool {
         let page_size = self.page_size();
-        let host_page = self.host_page(page);
-        let protect_pending = self.memory_protect_pending(page);
         let initial_state = initial_page_state(perms, direct_code, entry_validated);
         let existing = self
             .pages
@@ -541,10 +545,8 @@ impl SmcTracker {
             });
         let may_be_guarded = coarse_invalidate.is_some();
         let may_be_writing = !may_be_guarded
-            && match existing {
-                Some((state, _)) => state == CodePageState::Writing,
-                None => initial_state == CodePageState::Writing,
-            };
+            && (initial_state == CodePageState::Writing
+                || existing.is_some_and(|(state, _)| state == CodePageState::Writing));
         if may_be_writing || may_be_guarded {
             notify_non_stable(may_be_writing, may_be_guarded);
         }
@@ -553,7 +555,11 @@ impl SmcTracker {
             let (rec, inserted) = match self.pages.entry(page) {
                 hashbrown::hash_map::Entry::Occupied(entry) => {
                     let rec = entry.into_mut();
-                    rec.perms |= perms;
+                    if direct_code && rec.protection.is_none() {
+                        rec.perms = perms;
+                    } else {
+                        rec.perms |= perms;
+                    }
                     (rec, false)
                 }
                 hashbrown::hash_map::Entry::Vacant(entry) => (
@@ -582,10 +588,15 @@ impl SmcTracker {
                 if known_absent || !rec.blocks.contains(&watch) {
                     rec.blocks.push(watch);
                 }
+                if rec.state == CodePageState::Stable
+                    && rec.protection.is_none()
+                    && rec.perms.contains(MemoryPerms::WRITE)
+                {
+                    rec.state = CodePageState::Writing;
+                }
                 let needs_protect = rec.perms.contains(MemoryPerms::WRITE)
                     && rec.state == CodePageState::Writing
-                    && rec.dirty_ranges.is_empty()
-                    && !protect_pending;
+                    && rec.dirty_ranges.is_empty();
                 (inserted, old_state, rec.state, needs_protect)
             }
         };
@@ -597,16 +608,8 @@ impl SmcTracker {
         if coarse_invalidate.is_some() {
             return false;
         }
-        if needs_protect
-            && let Some(protection) = host_page
-                .and_then(|host| (self.platform.protect_page)(host, page_size as usize, perms))
-        {
-            if let Some(rec) = self.pages.get_mut(&page) {
-                let prev = rec.state;
-                rec.state = CodePageState::Stable;
-                rec.protection = Some(protection);
-                self.transition_state(prev, CodePageState::Stable);
-            }
+        if needs_protect {
+            self.protect_page(page);
         }
         true
     }
@@ -674,33 +677,35 @@ impl SmcTracker {
                     && !self.memory_protect_pending(*page)
             })
             .collect();
-        let removed = candidates.len();
-        for page in candidates {
-            self.forget_page(page);
-        }
-        removed
+        candidates
+            .into_iter()
+            .filter(|&page| self.forget_page(page))
+            .count()
     }
 
     pub fn clear(&mut self) -> usize {
-        let pages = core::mem::take(&mut self.pages);
         self.block_pages.clear();
-        self.tracked_pages_by_code_page.clear();
-        self.writing_count = 0;
-        self.guarded_count = 0;
-        let removed = pages.len();
-        let page_size = self.page_size();
-        for (page, record) in pages {
-            if let Some(protection) = record.protection
-                && let Some(host) = self.host_page(page)
-            {
-                let _ = (self.platform.restore_page)(host, page_size as usize, protection);
-            }
+        let pages: Vec<_> = self.pages.keys().copied().collect();
+        for record in self.pages.values_mut() {
+            record.blocks.clear();
         }
-        removed
+        pages
+            .into_iter()
+            .filter(|&page| self.forget_page(page))
+            .count()
     }
 
-    #[cfg(test)]
-    fn tracks_write(&self, fault_addr: u64) -> bool {
+    fn note_restore(&mut self, page: u64) {
+        self.restore_sequence = self.restore_sequence.wrapping_add(1).max(1);
+        self.restored_pages.insert(page, self.restore_sequence);
+    }
+
+    pub(crate) fn restored_write(&self, address: u64) -> Option<u64> {
+        let page = address & !(self.page_size() - 1);
+        self.restored_pages.get(&page).copied()
+    }
+
+    pub(crate) fn tracks_write(&self, fault_addr: u64) -> bool {
         let page = fault_addr & !(self.page_size() - 1);
         self.pages
             .get(&page)
@@ -864,6 +869,7 @@ impl SmcTracker {
             rec.remember_dirty_ranges(&invalidate);
             self.transition_state(previous, CodePageState::Writing);
             self.index_code_ranges(page, &invalidate);
+            self.note_restore(page);
             prep.restored = true;
         }
         prep
@@ -884,6 +890,13 @@ impl SmcTracker {
     }
 
     pub(crate) fn memory_protection_changed(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let first = start & !(self.page_size() - 1);
+        while let Some((&page, _)) = self.restored_pages.range(first..end).next() {
+            self.restored_pages.remove(&page);
+        }
         let pages = self.tracked_pages_in_range(start, end);
         for page in pages {
             if let Some(rec) = self.pages.get_mut(&page) {
@@ -970,13 +983,18 @@ impl SmcTracker {
     #[cfg(test)]
     fn handle_write_fault(&mut self, fault_addr: u64) -> SmcFaultResult {
         let invalidate = self.write_fault_ranges(fault_addr);
-        if !self.open_write_page(fault_addr, &invalidate) {
+        if !self.open_write_page(fault_addr, &invalidate, || true) {
             return SmcFaultResult::NotTracked;
         }
         SmcFaultResult::Handled { invalidate }
     }
 
-    pub(crate) fn open_write_page(&mut self, fault_addr: u64, invalidate: &[GuestRange]) -> bool {
+    pub(crate) fn open_write_page(
+        &mut self,
+        fault_addr: u64,
+        invalidate: &[GuestRange],
+        writable: impl FnOnce() -> bool,
+    ) -> bool {
         let page_size = self.page_size();
         let page = fault_addr & !(page_size - 1);
         if self.memory_protect_pending(fault_addr) {
@@ -984,7 +1002,7 @@ impl SmcTracker {
         }
         let host_page = self.host_page(page);
 
-        let (previous, new_state) = {
+        let (previous, new_state, restored) = {
             let Some(rec) = self.pages.get_mut(&page) else {
                 return false;
             };
@@ -993,13 +1011,15 @@ impl SmcTracker {
             }
 
             let previous = rec.state;
-            if let Some(protection) = rec.protection {
-                if !host_page.is_some_and(|host| {
+            let restored = rec.protection.is_some_and(|protection| {
+                host_page.is_some_and(|host| {
                     (self.platform.restore_page)(host, page_size as usize, protection)
-                }) {
-                    return false;
-                }
-                rec.protection = None;
+                })
+            });
+            if !restored && !writable() {
+                return false;
+            }
+            if rec.protection.take().is_some() {
                 rec.write_faults = rec.write_faults.saturating_add(1);
                 rec.state = if rec.write_faults >= GUARDED_WRITE_FAULTS {
                     CodePageState::Guarded
@@ -1008,8 +1028,11 @@ impl SmcTracker {
                 };
             }
             rec.remember_dirty_ranges(invalidate);
-            (previous, rec.state)
+            (previous, rec.state, restored)
         };
+        if restored {
+            self.note_restore(page);
+        }
         self.transition_state(previous, new_state);
         self.index_code_ranges(page, invalidate);
 
@@ -1085,23 +1108,26 @@ impl SmcTracker {
             rec.state = CodePageState::Stable;
             rec.protection = Some(protection);
         }
+        self.restored_pages.remove(&page);
         self.transition_state(CodePageState::Writing, CodePageState::Stable);
         true
     }
 
-    fn forget_page(&mut self, page: u64) {
-        let page_size = self.page_size();
-        let host_page = self.host_page(page);
+    fn forget_page(&mut self, page: u64) -> bool {
+        if let Some(protection) = self.write_guard_protection(page) {
+            if !self.host_page(page).is_some_and(|host| {
+                (self.platform.restore_page)(host, self.page_size() as usize, protection)
+            }) {
+                return false;
+            }
+            self.note_restore(page);
+        }
         let Some(record) = self.pages.remove(&page) else {
-            return;
+            return false;
         };
         self.sub_state_count(record.state);
         self.unindex_code_ranges(page, &record.dirty_ranges);
-        if let Some(protection) = record.protection
-            && let Some(host) = host_page
-        {
-            let _ = (self.platform.restore_page)(host, page_size as usize, protection);
-        }
+        true
     }
 
     fn tracked_pages_in_range(&self, guest_start: u64, guest_end: u64) -> Vec<u64> {
@@ -1236,7 +1262,7 @@ impl PageRecord {
     #[must_use]
     #[cfg(test)]
     fn is_write_protected(&self) -> bool {
-        self.perms.contains(MemoryPerms::WRITE) && self.state == CodePageState::Stable
+        self.protection.is_some()
     }
 
     #[must_use]
@@ -2393,6 +2419,7 @@ mod tests {
                     start: 0x2000,
                     end: 0x2010,
                 }],
+                || false,
             ));
         }
         assert!(!locked.is_all_stable());
@@ -2619,5 +2646,13 @@ mod tests {
         assert!(prep.pinned && !prep.restored);
         tracker.end_memory_protect(0x2000, 0x2010, false);
         assert!(tracker.is_write_guarded(0x2000));
+        tracker.unregister_block(0x2000);
+        assert_eq!(tracker.forget_code_range(0x2000, 0x2010), 0);
+        assert_eq!(tracker.clear(), 0);
+        assert!(tracker.is_write_guarded(0x2000));
+        assert_eq!(tracker.restored_write(0x2000), None);
+        tracker.memory_protection_changed(0x2000, 0x3000);
+        assert_eq!(tracker.clear(), 1);
+        assert!(!tracker.is_write_guarded(0x2000));
     }
 }

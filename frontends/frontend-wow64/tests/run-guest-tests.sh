@@ -57,11 +57,15 @@ if [[ -n "$builtin_dll" ]]; then
 fi
 
 failed=0
-for item in hello:42 thread-context:71 exception:72 smc:73 smc-race:77 unaligned:78 x87-store:79 x87-compare:80 processor:74 features:75 tf:76 guard-stack:81 xstate:82; do
+for item in hello:42 thread-context:71 process-term:64 exception:72 smc:73 smc-race:77 unaligned:78 x87-store:79 x87-compare:80 processor:74 features:75 tf:76 guard-stack:81 xstate:82; do
   name="${item%%:*}"
   expected="${item##*:}"
   set +e
-  "$wine" "$bins/$name.exe"
+  if [[ "$name" == process-term ]] && command -v timeout >/dev/null; then
+    timeout 30s "$wine" "$bins/$name.exe"
+  else
+    "$wine" "$bins/$name.exe"
+  fi
   status=$?
   set -e
   if [[ "$status" -ne "$expected" ]]; then

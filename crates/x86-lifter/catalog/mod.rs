@@ -31,6 +31,7 @@ pub(crate) fn generate() {
     output.push_str(&format!(
         "const GENERATED_CODE_COUNT: usize = {};\n\
          pub const SUPPORTED_CODE_COUNT: usize = {supported};\n\
+         #[allow(clippy::large_const_arrays)]\n\
          const CODE_CLASSES: [InstClass; GENERATED_CODE_COUNT] = [\n",
         classes.len()
     ));

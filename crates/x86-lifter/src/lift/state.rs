@@ -56,6 +56,8 @@ impl GuestStateLayout {
     }
 }
 
+type SibCacheEntry = (ValueId, ValueId, u8, ValueId, u32);
+
 pub(super) struct GuestState {
     layout: GuestStateLayout,
     source: Option<SourceId>,
@@ -87,7 +89,7 @@ pub(super) struct GuestState {
     direction_flag: Option<ValueId>,
     direction_step: Option<ValueId>,
     rflags_system: Option<ValueId>,
-    sib_cache: [Option<(ValueId, ValueId, u8, ValueId, u32)>; 2],
+    sib_cache: [Option<SibCacheEntry>; 2],
     sib_cursor: u8,
     sib_epoch: u32,
     x87_stack: X87VirtualStack,

@@ -728,6 +728,7 @@ version = "0.1.0"
 dependencies = [
  "backend-aarch64",
  "runtime",
+ "spin 0.10.0",
  "translator-config",
 ]
 

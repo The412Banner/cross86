@@ -20,6 +20,12 @@ macro_rules! define_telemetry {
             }
         }
 
+        impl Default for Telemetry {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
         #[cfg(test)]
         const TELEMETRY_WORDS: usize = 1 + [$(stringify!($field)),+].len();
     };

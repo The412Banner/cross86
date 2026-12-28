@@ -44,11 +44,7 @@ pub fn linux_host_features() -> HostFeatures {
     let hwcap2 = hostcalls::auxv_value(AT_HWCAP2).unwrap_or(0);
     let features = host_features_from_auxv(hwcap, hwcap2, sve_len_bits());
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    let features = if features.contains(HostFeatures::RCPC2) {
-        features | linux_cpu_tuning().unwrap_or(HostFeatures::AVOID_LDAPUR)
-    } else {
-        features
-    };
+    let features = features.with_cpu_tuning(linux_cpu_tuning);
     features
 }
 
@@ -146,7 +142,7 @@ pub fn host_features_from_auxv(
             features |= HostFeatures::CSSC;
         }
         if (hwcap2 & HWCAP2_RNG) != 0 {
-            features |= HostFeatures::RDRAND;
+            features |= HostFeatures::RDRAND | HostFeatures::NATIVE_RNG;
         }
         if (hwcap2 & HWCAP2_WFXT) != 0 {
             features |= HostFeatures::WFXT;
@@ -308,6 +304,7 @@ mod tests {
         assert!(features.contains(HostFeatures::FLAGM2));
         assert!(features.contains(HostFeatures::FRINTTS));
         assert!(features.contains(HostFeatures::RDRAND));
+        assert!(features.contains(HostFeatures::NATIVE_RNG));
         assert!(features.contains(HostFeatures::ECV));
         assert!(features.contains(HostFeatures::AFP));
         assert!(features.contains(HostFeatures::RPRES));

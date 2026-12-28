@@ -223,6 +223,79 @@ fn read_guest_c_string_handles_strings_at_region_end() {
 }
 
 #[test]
+fn arch_prctl_controls_cpuid_on_both_x86_abis() {
+    for (mode, number, code_reg, arg_reg) in [
+        (GuestMode::X86_64, 158, Gpr::Rdi, Gpr::Rsi),
+        (GuestMode::X86, 384, Gpr::Rbx, Gpr::Rcx),
+    ] {
+        let process = LinuxProcess::new(mode);
+        let mut thread = process.new_thread();
+        let dispatcher = LinuxSyscallDispatcher::new(process);
+        let mut guest = GuestContext::default();
+        let mut arch_prctl = |code, arg| {
+            guest.gpr[Gpr::Rax.index()] = number;
+            guest.gpr[code_reg.index()] = code;
+            guest.gpr[arg_reg.index()] = arg;
+            assert_eq!(
+                dispatcher.dispatch(mode, &mut thread, &mut guest),
+                LinuxSyscallOutcome::Continue
+            );
+            guest.gpr[Gpr::Rax.index()]
+        };
+
+        assert_eq!(arch_prctl(ARCH_GET_CPUID, u64::MAX), 1);
+        for enable in [1, 42] {
+            assert_eq!(arch_prctl(ARCH_SET_CPUID, 0), 0);
+            assert_eq!(arch_prctl(ARCH_GET_CPUID, u64::MAX), 0);
+            assert_eq!(arch_prctl(ARCH_SET_CPUID, enable), 0);
+            assert_eq!(arch_prctl(ARCH_GET_CPUID, 0), 1);
+        }
+    }
+}
+
+#[test]
+fn x86_arch_prctl_rejects_segment_base_operations() {
+    for mode in [GuestMode::X86, GuestMode::X86_64] {
+        let process = LinuxProcess::new(mode);
+        let mut thread = process.new_thread();
+        let dispatcher = LinuxSyscallDispatcher::new(process);
+        let mut guest = GuestContext::default();
+        for code in [ARCH_SET_FS, ARCH_SET_GS, ARCH_GET_FS, ARCH_GET_GS] {
+            guest.gpr[Gpr::Rax.index()] = X86Sysno::arch_prctl.nr();
+            guest.gpr[Gpr::Rbx.index()] = code;
+            guest.gpr[Gpr::Rcx.index()] = 0x1234;
+            assert_eq!(
+                dispatcher.dispatch_x86(&mut thread, &mut guest),
+                LinuxSyscallOutcome::Continue
+            );
+            assert_eq!(guest.gpr[Gpr::Rax.index()] as i32, -ERRNO_EINVAL);
+        }
+    }
+}
+
+#[test]
+fn clone_for_guest_clone_inherits_cpuid_faulting() {
+    let mut parent = LinuxThread::new();
+    parent.set_cpuid_faulting(true);
+    let flags = LinuxCloneFlags::VM | LinuxCloneFlags::SIGHAND | LinuxCloneFlags::THREAD;
+    let clone = LinuxCloneRequest::from_clone_syscall(
+        flags.bits(),
+        0,
+        0,
+        0,
+        0,
+        LinuxCloneTlsMode::FsBase,
+        0,
+    );
+    for request in [LinuxCloneRequest::from_fork(0), clone] {
+        let mut child = parent.clone_for_guest_clone(&request);
+        assert!(child.cpuid_faulting());
+        child.set_cpuid_faulting(false);
+        assert!(parent.cpuid_faulting());
+    }
+}
+
+#[test]
 fn arch_prctl_sets_and_gets_fs_base() {
     let process = LinuxProcess::with_default_address_space(GuestMode::X86_64)
         .unwrap_or_else(|err| panic!("process creation failed: {err}"));
@@ -1590,28 +1663,25 @@ fn seccomp_firefox_probes_use_guest_state() {
     );
 }
 
-#[test]
-fn seccomp_filter_is_installed_and_executed() {
-    let process = LinuxProcess::with_default_address_space(GuestMode::X86_64)
-        .unwrap_or_else(|err| panic!("process creation failed: {err}"));
-    let dispatcher = LinuxSyscallDispatcher::new(process.clone());
-    let mut thread = process.new_thread();
+fn install_seccomp_filter(
+    dispatcher: &LinuxSyscallDispatcher,
+    thread: &mut LinuxThread,
+    flags: u32,
+    action: u32,
+) {
+    let process = dispatcher.process();
     let mut guest = GuestContext::default();
 
     let filter_addr = 0x4120_0000;
     let prog_addr = 0x4120_1000;
-    map_bytes(
-        &process,
-        filter_addr,
-        &sock_filter_bytes(0x06, 0, 0, crate::seccomp::RET_ERRNO | 77),
-    );
-    map_bytes(&process, prog_addr, &sock_fprog_bytes(1, filter_addr));
+    map_bytes(process, filter_addr, &sock_filter_bytes(0x06, 0, 0, action));
+    map_bytes(process, prog_addr, &sock_fprog_bytes(1, filter_addr));
 
     guest.gpr[Gpr::Rax.index()] = X64Sysno::prctl.nr();
     guest.gpr[Gpr::Rdi.index()] = crate::seccomp::PR_SET_NO_NEW_PRIVS as u64;
     guest.gpr[Gpr::Rsi.index()] = 1;
     assert_eq!(
-        dispatcher.dispatch_x86_64(&mut thread, &mut guest),
+        dispatcher.dispatch_x86_64(thread, &mut guest),
         LinuxSyscallOutcome::Continue
     );
     assert_eq!(decode_guest_result(guest.gpr[Gpr::Rax.index()]), Ok(0));
@@ -1622,20 +1692,111 @@ fn seccomp_filter_is_installed_and_executed() {
 
     guest.gpr[Gpr::Rax.index()] = X64Sysno::seccomp.nr();
     guest.gpr[Gpr::Rdi.index()] = crate::seccomp::OP_SET_MODE_FILTER as u64;
-    guest.gpr[Gpr::Rsi.index()] = 0;
+    guest.gpr[Gpr::Rsi.index()] = u64::from(flags);
     guest.gpr[Gpr::Rdx.index()] = prog_addr;
     assert_eq!(
-        dispatcher.dispatch_x86_64(&mut thread, &mut guest),
+        dispatcher.dispatch_x86_64(thread, &mut guest),
         LinuxSyscallOutcome::Continue
     );
     assert_eq!(decode_guest_result(guest.gpr[Gpr::Rax.index()]), Ok(0));
+    assert!(!thread.seccomp_ref().pending_host_no_new_privs());
+}
 
+#[test]
+fn seccomp_filter_is_installed_and_executed() {
+    let process = LinuxProcess::new(GuestMode::X86_64);
+    let mut thread = process.new_thread();
+    let dispatcher = LinuxSyscallDispatcher::new(process);
+    install_seccomp_filter(&dispatcher, &mut thread, 0, seccomp::RET_ERRNO | 77);
+
+    let mut guest = GuestContext::default();
     guest.gpr[Gpr::Rax.index()] = X64Sysno::getpid.nr();
     assert_eq!(
         dispatcher.dispatch_x86_64(&mut thread, &mut guest),
         LinuxSyscallOutcome::Continue
     );
     assert_eq!(decode_guest_result(guest.gpr[Gpr::Rax.index()]), Err(77));
+}
+
+fn first_syscall_after_tsync(mode: GuestMode, number: u64, action: u32) -> Result<u64, i32> {
+    let process = LinuxProcess::new(GuestMode::X86_64);
+    let mut sibling = process.new_thread();
+    process.register_thread(&sibling);
+    let host_privs = || hostcalls::prctl(seccomp::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
+    let initial = host_privs();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut installer = process.new_thread();
+            let dispatcher = LinuxSyscallDispatcher::new(process.clone());
+            install_seccomp_filter(
+                &dispatcher,
+                &mut installer,
+                seccomp::FILTER_FLAG_TSYNC,
+                action,
+            );
+        });
+    });
+    assert_eq!(host_privs(), initial);
+    assert!(sibling.seccomp_ref().no_new_privs());
+    assert!(sibling.seccomp_ref().pending_host_no_new_privs());
+
+    let dispatcher = LinuxSyscallDispatcher::new(process);
+    let mut guest = GuestContext::default();
+    guest.gpr[Gpr::Rax.index()] = X64Sysno::getpid.nr();
+    assert!(!dispatcher.dispatch_x86_64_cached_identity(&sibling, &mut guest));
+    assert!(sibling.seccomp_ref().pending_host_no_new_privs());
+    guest.gpr[Gpr::Rax.index()] = number;
+    let (prctl, option) = match mode {
+        GuestMode::X86 => (X86Sysno::prctl.nr(), Gpr::Rbx),
+        GuestMode::X86_64 => (X64Sysno::prctl.nr(), Gpr::Rdi),
+    };
+    if number == prctl {
+        guest.gpr[option.index()] = seccomp::PR_GET_NO_NEW_PRIVS as u64;
+    }
+    assert_eq!(
+        dispatcher.dispatch(mode, &mut sibling, &mut guest),
+        LinuxSyscallOutcome::Continue
+    );
+    assert_eq!(host_privs(), Ok(1));
+    assert!(!sibling.seccomp_ref().pending_host_no_new_privs());
+    assert!(sibling.seccomp_ref().needs_dispatch());
+    decode_guest_result(guest.gpr[Gpr::Rax.index()])
+}
+
+#[test]
+fn seccomp_tsync_sets_host_no_new_privs_before_denied_execve() {
+    assert_eq!(
+        first_syscall_after_tsync(
+            GuestMode::X86_64,
+            X64Sysno::execve.nr(),
+            seccomp::RET_ERRNO | 77
+        ),
+        Err(77)
+    );
+}
+
+#[test]
+fn seccomp_tsync_sets_host_no_new_privs_before_prctl() {
+    assert_eq!(
+        first_syscall_after_tsync(GuestMode::X86_64, X64Sysno::prctl.nr(), seccomp::RET_ALLOW),
+        Ok(1)
+    );
+}
+
+#[test]
+fn seccomp_tsync_sets_host_no_new_privs_before_compat_prctl() {
+    assert_eq!(
+        first_syscall_after_tsync(GuestMode::X86, X86Sysno::prctl.nr(), seccomp::RET_ALLOW),
+        Ok(1)
+    );
+}
+
+#[test]
+fn seccomp_tsync_filters_unknown_syscalls() {
+    assert_eq!(
+        first_syscall_after_tsync(GuestMode::X86_64, u64::MAX, seccomp::RET_ERRNO | 77),
+        Err(77)
+    );
 }
 
 #[test]

@@ -19,6 +19,7 @@ use runtime::context::{GuestContext, GuestContextLayout};
 use runtime::execution::Backend;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 use runtime::execution::{ExitTag, encode_host_exit};
+use runtime::frontend::GuestMode;
 use runtime::memory::{ExecutableRange, FrontendMemoryError};
 
 use crate::RegisterConstraints;
@@ -1126,7 +1127,7 @@ fn cache_artifact_relocates_guest_address_before_image() {
 
 #[test]
 fn cache_artifact_relocates_code_and_metadata_together() {
-    let output = compile_cacheable(&[0x0f, 0x0b]);
+    let output = compile_cacheable(&[0x0f, 0x01, 0xe8, 0x0f, 0x0b]);
     let image_id = CodeImageId::new([0xa5; CodeImageId::LEN]);
     let original_image = CodeImage::new(image_id, 0x1000, 0x2000)
         .unwrap_or_else(|| unreachable!("test image is valid"));
@@ -1140,6 +1141,12 @@ fn cache_artifact_relocates_code_and_metadata_together() {
             .unwrap_or_else(|error| panic!("artifact decode failed: {error}"));
 
     assert_eq!(decoded.guest_start, output.guest_start + 0x8000);
+    assert!(
+        decoded
+            .code_words()
+            .windows(2)
+            .any(|w| w == [enc::dsb(0xb), enc::isb()])
+    );
     for relocation in output.guest_address_relocations() {
         let start = relocation.word_offset as usize;
         let slot = &decoded.code_words()[start..start + 4];
@@ -2092,9 +2099,14 @@ struct SplitCode<'a> {
     code: Code<'a>,
     split: u64,
     tail: Result<(), FrontendMemoryError>,
+    guarded_tail: bool,
 }
 
 impl CodeSource for SplitCode<'_> {
+    fn target_requires_code_validation(&self, guest_rip: u64) -> bool {
+        self.guarded_tail && guest_rip >= self.split
+    }
+
     fn query_executable_range(
         &self,
         guest_rip: u64,
@@ -2136,6 +2148,7 @@ fn compile_split(
             code: Code { rip, bytes },
             split: rip + split as u64,
             tail,
+            guarded_tail: false,
         },
     )
 }
@@ -2212,6 +2225,139 @@ fn guarded_decode_stops_after_first_memory_write() {
     assert_eq!(version.ranges()[0].bytes(), &bytes[..7]);
     assert_eq!(output.entrypoints()[0].linked_offset, 12);
     assert_eq!(output.entrypoints().len(), 1);
+}
+
+#[test]
+fn guarded_backward_store_exits_to_the_primary_entry() -> Result<(), crate::BackendError> {
+    use aarch64_ir::{ExitReason, ExitTarget, TerminatorKind};
+
+    let bytes = [
+        0xb8, 0x11, 0, 0, 0, 0x85, 0xc9, 0x74, 0x0b, 0x80, 0x35, 0xf1, 0xff, 0xff, 0xff, 0x33,
+        0xff, 0xc9, 0xeb, 0xec, 0xc3,
+    ];
+    let request = CompileRequest::new(0x1010)
+        .with_code_validation(CodeValidation::Entry)
+        .with_budget(BlockBudget {
+            instruction_limit: 32,
+            block_limit: 8,
+        });
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    let source = Code {
+        rip: 0x1000,
+        bytes: &bytes,
+    };
+    let compiler = backend.compiler();
+    let ir = compiler.lift(request, &source)?;
+    let store = ir
+        .blocks()
+        .filter_map(|(_, block)| block.terminator())
+        .find(|term| {
+            term.source()
+                .and_then(|id| ir.source(id))
+                .is_some_and(|source| source.ip() == 0x1009)
+        });
+    assert_eq!(
+        store.map(|term| term.kind()),
+        Some(TerminatorKind::Exit {
+            reason: ExitReason::Direct,
+            target: ExitTarget::Guest(0x1010),
+        })
+    );
+
+    let output = compiler.compile(request, &source)?;
+    assert_eq!(output.instruction_count, 7);
+    let [entry] = output.entrypoints() else {
+        panic!("expected only the guarded primary entry");
+    };
+    assert_eq!(entry.guest_rip, 0x1010);
+    assert!(entry.allow_direct_link());
+    assert_eq!(entry.cache_offset, entry.linked_offset);
+    assert_eq!(entry.linked_offset, 12);
+    assert!(entry.linked_offset < output.body_word_offset() * 4);
+    let [link] = output.pending_links.as_slice() else {
+        panic!("expected a single link from the store");
+    };
+    assert_eq!(link.exit_rip, 0x1009);
+    assert_eq!(link.exit_tag, runtime::execution::ExitTag::Fallthrough);
+    assert_eq!(link.target_rip, entry.guest_rip);
+    let unchecked =
+        compiler.compile(request.with_code_validation(CodeValidation::None), &source)?;
+    assert!(unchecked.pending_links.is_empty());
+    Ok(())
+}
+
+#[test]
+fn budget_and_range_cuts_exit_to_an_existing_block() -> Result<(), crate::BackendError> {
+    for bytes in [
+        &[0x90, 0xeb, 0xfd][..],
+        &[0xeb, 0, 0xeb, 0xfc],
+        &[0x75, 0, 0xeb, 0xfc],
+    ] {
+        let split = bytes.len() - 2;
+        let primary = 0x1000 + split as u64;
+        let request = CompileRequest::new(primary);
+        let budget = compile_request(
+            bytes,
+            request.with_budget(BlockBudget {
+                instruction_limit: 2,
+                block_limit: 8,
+            }),
+        );
+        assert!(budget.cut_at_budget());
+        let range = compile_split(bytes, split, Ok(()), request)?;
+        assert!(!range.cut_at_budget());
+        for output in [budget, range] {
+            let [link] = output.pending_links.as_slice() else {
+                panic!("expected a direct exit at the decode limit");
+            };
+            assert_eq!((link.exit_rip, link.target_rip), (0x1000, primary));
+        }
+        assert!(compile_request(bytes, request).pending_links.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn division_fallthrough_obeys_target_validation() -> Result<(), crate::BackendError> {
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    for divisor in [0x30, 0x38] {
+        let bytes = [0xf7, divisor, 0xc3];
+        for (validation, guarded_tail, external) in [
+            (CodeValidation::None, false, false),
+            (CodeValidation::Entry, false, false),
+            (CodeValidation::None, true, true),
+            (CodeValidation::Entry, true, false),
+        ] {
+            let source = SplitCode {
+                code: Code {
+                    rip: 0x1000,
+                    bytes: &bytes,
+                },
+                split: 0x1002,
+                tail: Ok(()),
+                guarded_tail,
+            };
+            let request = CompileRequest::new(0x1000).with_code_validation(validation);
+            let output = backend.compiler().compile(request, &source)?;
+            if external {
+                assert_eq!(output.instruction_count, 1);
+                assert_eq!(output.pending_links.len(), 1);
+                assert_eq!(output.pending_links[0].target_rip, source.split);
+            } else {
+                assert_eq!(output.instruction_count, 2);
+                assert!(output.pending_links.is_empty());
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -2638,6 +2784,30 @@ fn forward_invalid_target_is_compiled_as_a_trap() {
             .iter()
             .all(|link| link.target_rip != 0x1005)
     );
+}
+
+#[test]
+fn vmcall_and_vmmcall_compile_as_invalid_opcode_traps() {
+    for bytes in [
+        &[0x0f, 0x01, 0xc1][..], // vmcall
+        &[0x0f, 0x01, 0xd9][..], // vmmcall
+    ] {
+        let ir = lift(bytes);
+        assert!(matches!(
+            ir.block(ir.entry())
+                .and_then(|block| block.terminator())
+                .map(|terminator| terminator.kind()),
+            Some(aarch64_ir::TerminatorKind::Exit {
+                reason: aarch64_ir::ExitReason::Trap(aarch64_ir::TrapKind::InvalidOpcode),
+                ..
+            })
+        ));
+
+        let output = compile(bytes);
+        assert_eq!(output.instruction_count, 1);
+        assert!(!output.code_words().is_empty());
+        assert!(output.pending_links.is_empty());
+    }
 }
 
 #[test]
@@ -3862,6 +4032,157 @@ fn sign_extended_idiv_by_negative_one_keeps_overflow_check() {
     );
 }
 
+fn windows_counter_options() -> TranslationOptions {
+    TranslationOptions {
+        guest_abi: crate::GuestAbiOptions {
+            software_interrupt: crate::SoftwareInterruptAbi::Windows,
+            ..crate::GuestAbiOptions::default()
+        },
+        tsc: crate::TscClock::calibrated(24_000_000, 1_000_000_000),
+        ..TranslationOptions::default()
+    }
+}
+
+#[test]
+fn windows_int81_ignores_tsc_scaling_and_continues_decoding() {
+    let options = windows_counter_options();
+    assert!(!options.tsc.counter_to_guest.is_identity());
+    let unscaled = TranslationOptions {
+        tsc: crate::TscClock::raw(),
+        ..options
+    };
+    for mode in [GuestMode::X86_64, GuestMode::X86] {
+        let request = CompileRequest::new(0x1000).with_guest_mode(mode);
+        let compile =
+            |bytes: &[u8], options| compile_with(bytes, request, HostFeatures::empty(), options);
+        let bytes = &[0xcd, 0x81, 0x89, 0xc3];
+        let output = compile(bytes, options);
+        let words = output.code_words();
+        assert_eq!(output.instruction_count(), 2);
+        assert_eq!(output.guest_end(), 0x1004);
+        assert_eq!(words, compile(bytes, unscaled).code_words());
+        assert_eq!(words.iter().filter(|&&w| w & !31 == 0xd53b_e040).count(), 1);
+        assert!(!words.contains(&enc::isb()));
+        let rdtsc = &[0x0f, 0x31, 0x89, 0xc3];
+        let raw_tsc = compile(rdtsc, unscaled);
+        assert_ne!(raw_tsc.code_words(), compile(rdtsc, options).code_words());
+        if mode == GuestMode::X86 {
+            assert_eq!(words, raw_tsc.code_words());
+        } else {
+            assert!(words.contains(&(0xd53b_e040 | u32::from(JIT_ABI.guest.gprs[0]))));
+        }
+    }
+}
+
+#[test]
+fn windows_int81_can_be_inlined_in_a_leaf_function() {
+    let bytes = &[0xe8, 2, 0, 0, 0, 0xc3, 0x90, 0xcd, 0x81, 0xc3];
+    let output = compile_with(
+        bytes,
+        CompileRequest::new(0x1000).with_budget(BlockBudget {
+            instruction_limit: 16,
+            block_limit: 4,
+        }),
+        HostFeatures::empty(),
+        windows_counter_options(),
+    );
+    assert!(output.pending_links.is_empty());
+    assert!(
+        output
+            .covered_ranges()
+            .iter()
+            .any(|r| r.start == 0x1007 && r.end == 0x100a)
+    );
+    assert!(output.code_words().iter().any(|w| w & !31 == 0xd53b_e040));
+}
+
+#[test]
+fn linux_int81_ends_the_block_with_general_protection() {
+    use aarch64_ir::{ExitReason, ExitTarget, TerminatorKind, TrapKind};
+
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    let code = Code {
+        rip: 0x1000,
+        bytes: &[0xcd, 0x81, 0x90],
+    };
+    for mode in [GuestMode::X86_64, GuestMode::X86] {
+        let request = CompileRequest::new(code.rip).with_guest_mode(mode);
+        let ir = backend
+            .compiler()
+            .lift(request, &code)
+            .unwrap_or_else(|error| panic!("lifting int 0x81 failed: {error}"));
+        assert_eq!(
+            ir.block(ir.entry())
+                .and_then(|b| b.terminator())
+                .map(|t| t.kind()),
+            Some(TerminatorKind::Exit {
+                reason: ExitReason::Trap(TrapKind::GeneralProtection { error_code: 0x40a }),
+                target: ExitTarget::Guest(code.rip),
+            })
+        );
+        let output = backend
+            .compiler()
+            .compile(request, &code)
+            .unwrap_or_else(|error| panic!("compiling int 0x81 failed: {error}"));
+        assert_eq!(output.instruction_count(), 1);
+        assert!(output.code_words().iter().all(|w| w & !31 != 0xd53b_e040));
+    }
+}
+
+#[test]
+fn oryon_uses_rndr_for_rdrand_and_the_software_helper_for_rdseed() {
+    let rng = HostFeatures::NATIVE_RNG;
+    let oryon = rng | HostFeatures::AVOID_RNDRRS;
+    let rndr = enc::mrs(0, 0xd920);
+    let rndrrs = enc::mrs(0, 0xd921);
+    let cset_ne = enc::csinc(0, 0, 31, 31, 0);
+    let helper = enc::ldr_uoff(
+        1,
+        2,
+        2,
+        (runtime::helpers::HelperTableLayout::RDRAND / 8) as u32,
+    );
+    let result = enc::ldr_uoff(
+        1,
+        0,
+        JIT_ABI.context.into(),
+        (GuestContextLayout::RNG_STATE / 8) as u32,
+    );
+    for (modrm, features, expected) in [
+        (0xf0, oryon, Some(rndr)),
+        (0xf8, oryon, None),
+        (0xf8, rng, Some(rndrrs)),
+        (0xf0, HostFeatures::empty(), None),
+    ] {
+        let output = compile_with(
+            &[0x48, 0x0f, 0xc7, modrm],
+            CompileRequest::new(0x1000).with_single_instruction(),
+            features,
+            TranslationOptions::default(),
+        );
+        let words = output.code_words();
+        let reads: Vec<_> = words
+            .iter()
+            .map(|w| w & !31)
+            .filter(|&w| w == rndr || w == rndrrs)
+            .collect();
+        assert_eq!(reads, expected.as_slice());
+        assert_eq!(words.contains(&helper), expected.is_none());
+        assert_eq!(words.iter().any(|w| w & !31 == result), expected.is_none());
+        if let Some(mrs) = expected {
+            assert!(
+                words
+                    .windows(2)
+                    .any(|pair| pair[0] & !31 == mrs && pair[1] & !31 == cset_ne)
+            );
+        }
+    }
+}
+
 #[test]
 fn rdtsc_recombination_reuses_the_full_timestamp() {
     let ir = lift(&[
@@ -4261,6 +4582,355 @@ fn pshufd_half_rotation_lowers_to_one_ext() {
         1,
         "PSHUFD 0x4e should rotate the two 64-bit halves with one EXT"
     );
+}
+
+mod sha1 {
+    use super::*;
+
+    const K: [u32; 4] = [0x5a82_7999, 0x6ed9_eba1, 0x8f1b_bcdc, 0xca62_c1d6];
+
+    fn rounds(mut abcd: [u32; 4], mut e: u32, wk: [u32; 4], kind: usize) -> [u32; 4] {
+        for word in wk {
+            let [a, b, c, d] = abcd;
+            let f = match kind {
+                0 => (b & c) | (!b & d),
+                2 => (b & c) | (b & d) | (c & d),
+                _ => b ^ c ^ d,
+            };
+            let t = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(word);
+            abcd = [t, a, b.rotate_left(30), c];
+            e = d;
+        }
+        abcd
+    }
+
+    #[test]
+    fn scalar_e_matches_addition_in_the_last_x86_lane() {
+        let edges = [
+            0u32,
+            1,
+            2,
+            3,
+            0x7fff_ffff,
+            0x8000_0000,
+            0xffff_fffe,
+            u32::MAX,
+        ];
+        for (kind, k) in K.into_iter().enumerate() {
+            for a in edges {
+                for w in edges {
+                    let abcd = [a, !w, w ^ a, !a];
+                    let e = a.rotate_left(30);
+                    let mut msg = [!w, a, !a, w];
+                    let mut next = msg;
+                    next[3] = next[3].wrapping_add(e);
+                    msg.reverse();
+                    next.reverse();
+                    assert_eq!(
+                        rounds(abcd, 0, next.map(|x| x.wrapping_add(k)), kind),
+                        rounds(abcd, e, msg.map(|x| x.wrapping_add(k)), kind)
+                    );
+                }
+            }
+        }
+    }
+
+    fn compile_sha1(bytes: &[u8]) -> crate::Aarch64CompileOutput {
+        let output = compile_with(
+            bytes,
+            CompileRequest::new(0x1000),
+            HostFeatures::SHA,
+            TranslationOptions::default(),
+        );
+        assert_eq!(output.guest_end, 0x1000 + bytes.len() as u64);
+        output
+    }
+
+    fn movaps(dst: u8, src: u8) -> [u8; 3] {
+        [0x0f, 0x28, 0xc0 | (dst << 3) | src]
+    }
+
+    fn nexte(dst: u8, src: u8) -> [u8; 4] {
+        [0x0f, 0x38, 0xc8, 0xc0 | (dst << 3) | src]
+    }
+
+    fn rnds4(src: u8, kind: u8) -> [u8; 5] {
+        [0x0f, 0x3a, 0xcc, 0xc0 | src, kind]
+    }
+
+    fn schedule(bytes: &mut Vec<u8>, dst: u8) {
+        let lane = |offset| 4 + (dst + offset) % 4;
+        let base = 0xc0 | (dst << 3);
+        bytes.extend([0x0f, 0x38, 0xc9, base | lane(1)]);
+        bytes.extend([0x66, 0x0f, 0xef, base | lane(2)]);
+        bytes.extend([0x0f, 0x38, 0xca, base | lane(3)]);
+    }
+
+    fn hot_loop() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend(movaps(2, 0));
+        bytes.extend(rnds4(1, 0));
+        bytes.extend(movaps(1, 0));
+        bytes.extend(nexte(2, 5));
+        schedule(&mut bytes, 4);
+        bytes.extend(rnds4(2, 0));
+        bytes.extend(nexte(1, 4));
+        bytes.extend([0x66, 0x0f, 0x6f, 0xd0]);
+        bytes.extend(rnds4(1, 0));
+        bytes.extend(movaps(1, 0));
+        bytes
+    }
+
+    fn compression() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend(movaps(3, 0));
+        bytes.extend([0x66, 0x44, 0x0f, 0x6f, 0xc1]);
+        bytes.extend([0x66, 0x0f, 0xfe, 0xcc]);
+        for group in 0..20 {
+            let msg = 4 + group % 4;
+            let e = 1 + group % 2;
+            if group >= 4 {
+                schedule(&mut bytes, msg);
+            }
+            if group != 0 {
+                bytes.extend(nexte(e, msg));
+            }
+            bytes.extend(movaps(3 - e, 0));
+            bytes.extend(rnds4(e, group / 5));
+        }
+        bytes.extend([0x66, 0x0f, 0xfe, 0xc3]);
+        bytes.extend([0x41, 0x0f, 0x38, 0xc8, 0xc8]);
+        bytes
+    }
+
+    #[test]
+    fn rounds_keep_state_in_arm_order_across_moves() {
+        let code = compile_sha1(&hot_loop());
+        let words = &code.code_words()
+            [code.body_word_offset() as usize..code.epilogue_offset() as usize / 4];
+        let count = |mask: u32, opcode: u32| words.iter().filter(|&&w| w & mask == opcode).count();
+        assert_eq!(count(0xffe0_fc00, enc::sha1c(0, 0, 0)), 3);
+        assert_eq!(count(0xffff_fc00, enc::sha1su1(0, 0)), 1);
+        assert_eq!(count(0xffff_fc00, enc::sha1h(0, 0)), 2);
+        assert_eq!(count(0xffe0_fc00, enc::tbl_vec(1, 0, 0, 0, 0)), 8);
+        assert_eq!(count(0xffe0_fc00, enc::add_vec(1, 2, 0, 0, 0)), 3);
+        assert_eq!(count(0xffe0_fc00, enc::dup_elem(1, 0, 0, 0)), 1);
+        assert_eq!(count(0xffe0_8400, enc::ins_elem(0, 0, 0, 0)), 0);
+        for blend in [enc::bsl_vec, enc::bit_vec, enc::bif_vec] {
+            assert_eq!(count(0xffe0_fc00, blend(1, 0, 0, 0)), 0);
+        }
+        assert!(words.len() <= 26, "hot loop emitted {} words", words.len());
+    }
+
+    #[test]
+    fn compression_keeps_only_live_message_inserts() {
+        let code = compile_sha1(&compression());
+        let words = &code.code_words()
+            [code.body_word_offset() as usize..code.epilogue_offset() as usize / 4];
+        let count = |mask: u32, opcode: u32| words.iter().filter(|&&w| w & mask == opcode).count();
+        assert_eq!(count(0xffe0_fc00, enc::sha1c(0, 0, 0)), 5);
+        assert_eq!(count(0xffe0_fc00, enc::sha1p(0, 0, 0)), 10);
+        assert_eq!(count(0xffe0_fc00, enc::sha1m(0, 0, 0)), 5);
+        assert_eq!(count(0xffff_fc00, enc::sha1su1(0, 0)), 16);
+        assert_eq!(count(0xffff_fc00, enc::sha1h(0, 0)), 20);
+        assert_eq!(count(0xffe0_8400, enc::ins_elem(0, 0, 0, 0)), 2);
+        assert!(count(0xffe0_fc00, enc::tbl_vec(1, 0, 0, 0, 0)) <= 39);
+        assert!(
+            words.len() <= 182,
+            "compression emitted {} words",
+            words.len()
+        );
+    }
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_os = "linux", target_os = "android"),
+        not(feature = "arm64ec-abi-test")
+    ))]
+    mod native {
+        use super::*;
+
+        fn has_sha1() -> bool {
+            #[cfg(target_os = "macos")]
+            {
+                cfg!(target_feature = "sha2")
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            unsafe {
+                libc::getauxval(libc::AT_HWCAP) & libc::HWCAP_SHA1 != 0
+            }
+        }
+
+        fn xmm(mut words: [u32; 4]) -> [u8; 16] {
+            words.reverse();
+            pack(words)
+        }
+
+        fn pack(words: [u32; 4]) -> [u8; 16] {
+            let mut bytes = [0; 16];
+            for (lane, word) in bytes.chunks_exact_mut(4).zip(words) {
+                lane.copy_from_slice(&word.to_le_bytes());
+            }
+            bytes
+        }
+
+        #[test]
+        fn nexte_survives_rounds_and_overlapping_inputs() {
+            if !has_sha1() {
+                return;
+            }
+            for (kind, k) in K.into_iter().enumerate() {
+                for src in [0, 1, 2] {
+                    let mut bytes = nexte(1, src).to_vec();
+                    bytes.extend(rnds4(1, kind as u8));
+                    let code = compile_sha1(&bytes);
+                    for a in [0u32, 1, 0x8000_0000, u32::MAX] {
+                        let mut ctx = GuestContext::default();
+                        let abcd = [!a, 0x7fff_ffff, a, 0x0123_4567];
+                        let inputs = [abcd, [a, 7, 8, 9], [u32::MAX, 0, !a, a]];
+                        let mut msg = inputs[usize::from(src)];
+                        msg[0] = msg[0].wrapping_add(a.rotate_left(30));
+                        let expected = rounds(abcd, 0, msg.map(|w| w.wrapping_add(k)), kind);
+                        ctx.xmm[..3].copy_from_slice(&inputs.map(xmm));
+                        execute_block(&code, &mut ctx);
+                        assert_eq!(ctx.xmm[0], xmm(expected));
+                        assert_eq!(ctx.xmm[1], xmm(msg));
+                        assert_eq!(ctx.xmm[2], xmm(inputs[2]));
+                    }
+                }
+            }
+        }
+
+        fn digest(code: &crate::Aarch64CompileOutput, message: &[u8]) -> [u8; 20] {
+            let mut ctx = GuestContext::default();
+            ctx.xmm[0] = xmm([0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476]);
+            ctx.xmm[1] = xmm([0xc3d2_e1f0, 0, 0, 0]);
+            let mut padded = message.to_vec();
+            padded.push(0x80);
+            padded.resize((padded.len() + 8).next_multiple_of(64) - 8, 0);
+            padded.extend((message.len() as u64 * 8).to_be_bytes());
+            for block in padded.chunks_exact(64) {
+                for (reg, chunk) in ctx.xmm[4..8].iter_mut().zip(block.chunks_exact(16)) {
+                    reg.copy_from_slice(chunk);
+                    reg.reverse();
+                }
+                execute_block(code, &mut ctx);
+            }
+            let mut result = [0; 20];
+            result[..16].copy_from_slice(&ctx.xmm[0]);
+            result[..16].reverse();
+            result[16..].copy_from_slice(&ctx.xmm[1][12..]);
+            result[16..].reverse();
+            result
+        }
+
+        #[test]
+        fn all_eighty_rounds_match_known_digests() {
+            if !has_sha1() {
+                return;
+            }
+            let code = compile_sha1(&compression());
+            assert_eq!(
+                digest(&code, b""),
+                [
+                    0xda, 0x39, 0xa3, 0xee, 0x5e, 0x6b, 0x4b, 0x0d, 0x32, 0x55, 0xbf, 0xef, 0x95,
+                    0x60, 0x18, 0x90, 0xaf, 0xd8, 0x07, 0x09
+                ]
+            );
+            assert_eq!(
+                digest(&code, b"abc"),
+                [
+                    0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78,
+                    0x50, 0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d
+                ]
+            );
+            assert_eq!(
+                digest(
+                    &code,
+                    b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+                ),
+                [
+                    0x84, 0x98, 0x3e, 0x44, 0x1c, 0x3b, 0xd2, 0x6e, 0xba, 0xae, 0x4a, 0xa1, 0xf9,
+                    0x51, 0x29, 0xe5, 0xe5, 0x46, 0x70, 0xf1
+                ]
+            );
+            assert_eq!(
+                digest(&code, &[b'a'; 1000]),
+                [
+                    0x29, 0x1e, 0x9a, 0x6c, 0x66, 0x99, 0x49, 0x49, 0xb5, 0x7b, 0xa5, 0xe6, 0x50,
+                    0x36, 0x1e, 0x98, 0xfc, 0x36, 0xb1, 0xba
+                ]
+            );
+        }
+
+        #[test]
+        fn sha1h_and_rounds_handle_aliased_registers() -> Result<(), aarch64_ir::BuildError> {
+            use crate::compile::{AddressMode, CompilationBuffers, ContextBindings, RuntimeAbi};
+            use aarch64_ir::{
+                ExitReason, ExitTarget, GuestSource, Sha1RoundKind, SuperBlockBuilder, Type,
+            };
+
+            if !has_sha1() {
+                return Ok(());
+            }
+            let backend = Aarch64Backend::new(
+                HostFeatures::SHA,
+                TranslationOptions::default(),
+                runtime::platform::native_platform(),
+            );
+            let compiler = backend.compiler();
+            let req = CompileRequest::new(0x1000).with_single_instruction();
+            let source = Code {
+                rip: 0x1000,
+                bytes: &[0x90],
+            };
+            let decoded = compiler
+                .decode(req, &source, &mut CompilationBuffers::default())
+                .unwrap_or_else(|err| panic!("{err:?}"));
+            for (base, words, dst) in [(0, 2, 1), (0, 2, 2), (1, 2, 1), (0, 1, 1), (1, 1, 1)] {
+                let mut builder = SuperBlockBuilder::new(aarch64_ir::GuestMode::X86_64)?;
+                let s = builder.add_source(GuestSource::new(0x1000))?;
+                let mut b = builder.block(builder.entry())?;
+                let abcd = b.read_state(s, Type::V128, StateSlot::Vector(0))?;
+                let seed = b.read_state(s, Type::V128, StateSlot::Vector(1))?;
+                let wk = b.read_state(s, Type::V128, StateSlot::Vector(2))?;
+                let e = b.sha1_hash(s, seed)?;
+                b.write_state(s, e, StateSlot::Vector(1))?;
+                let v = [abcd, e, wk];
+                let result = b.sha1_rounds(s, v[base], e, v[words], Sha1RoundKind::Choose)?;
+                b.write_state(s, result, StateSlot::Vector(dst))?;
+                b.exit(Some(s), ExitReason::Direct, ExitTarget::Guest(0x1001))?;
+                let mut ir = builder.finish()?;
+                aarch64_ir::optimize(&mut ir, false);
+                let cfg = compiler.codegen_config(0, false, TranslationContext::BASELINE);
+                let machine = aarch64_codegen::compile(&ir, &ContextBindings, cfg)
+                    .unwrap_or_else(|err| panic!("{err:?}"));
+                let output = RuntimeAbi::lower(
+                    machine,
+                    req,
+                    &decoded,
+                    None,
+                    false,
+                    &source,
+                    AddressMode::Compact,
+                    false,
+                )
+                .unwrap_or_else(|err| panic!("{err:?}"));
+                let mut ctx = GuestContext::default();
+                let mut inputs = [[1, 2, 3, 4], [0x8000_0003u32, 5, 6, 7], [8, 9, 10, 11]];
+                ctx.xmm[..3].copy_from_slice(&inputs.map(pack));
+                inputs[1] = [inputs[1][0].rotate_left(30), 0, 0, 0];
+                inputs[usize::from(dst)] = rounds(inputs[base], inputs[1][0], inputs[words], 0);
+                execute_block(&output, &mut ctx);
+                assert_eq!(ctx.xmm[..3], inputs.map(pack));
+            }
+            Ok(())
+        }
+    }
 }
 
 #[test]
@@ -6205,88 +6875,147 @@ fn production_entry_executes_runtime_abi() {
         &[0x48, 0xc7, 0xc0, 42, 0, 0, 0], // mov rax, 42
         CompileRequest::new(0x1000).with_single_instruction(),
     );
-    let bytes = core::mem::size_of_val(output.code_words());
-    let stubs = super::RuntimeStubs::new(HostFeatures::empty());
-    let stub_bytes = core::mem::size_of_val(stubs.words());
-    let memory = unsafe {
-        // SAFETY: the mapping is released before the test returns.
-        libc::mmap(
-            core::ptr::null_mut(),
-            bytes,
-            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-            libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
-            -1,
-            0,
-        )
-    };
-    assert_ne!(memory, libc::MAP_FAILED);
-    let stub_memory = unsafe {
-        // SAFETY: the mapping is released before the test returns.
-        libc::mmap(
-            core::ptr::null_mut(),
-            stub_bytes,
-            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-            libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_JIT,
-            -1,
-            0,
-        )
-    };
-    assert_ne!(stub_memory, libc::MAP_FAILED);
-    unsafe {
-        // SAFETY: MAP_JIT permits writes while the per-thread write gate is disabled.
-        pthread_jit_write_protect_np(0);
-        core::ptr::copy_nonoverlapping(
-            output.code_words().as_ptr(),
-            memory.cast(),
-            output.code_words().len(),
-        );
-        core::ptr::copy_nonoverlapping(
-            stubs.words().as_ptr(),
-            stub_memory.cast(),
-            stubs.words().len(),
-        );
-        sys_icache_invalidate(memory.cast_const(), bytes);
-        sys_icache_invalidate(stub_memory.cast_const(), stub_bytes);
-        pthread_jit_write_protect_np(1);
-    }
-
-    let entry = unsafe {
-        // SAFETY: `memory` contains one complete AArch64 block using the runtime entry ABI.
-        core::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn(*mut GuestContext) -> u64>(
-            memory,
-        )
-    };
     let mut context = GuestContext::default();
-    let stub_base = stub_memory as u64;
-    context.runtime.jit_dispatch_entry = stubs.dispatch_entry(stub_base);
-    context.runtime.jit_native_exit_entry = stubs.native_exit_entry(stub_base);
-    context.backend.native_leaf_return_entry = stubs.native_leaf_return_entry(stub_base);
-    context.backend.native_jump_entry = stubs.native_jump_entry(stub_base);
-    context.runtime.jit_return_entry = stubs.return_entry(stub_base);
-    let result = unsafe {
-        // SAFETY: the generated block receives a valid mutable guest context.
-        entry(&mut context)
-    };
-
-    assert_eq!(
-        result,
-        encode_host_exit(),
-        "generated code: {:08x?}",
-        output.code_words()
-    );
+    execute_block(&output, &mut context);
     assert_eq!(context.gpr[0], 42);
     assert_eq!(context.runtime.exit.exit_tag(), Some(ExitTag::Fallthrough));
     assert_eq!(context.runtime.exit.rip, 0x1007);
-    let unmap = unsafe {
-        // SAFETY: `memory` and `bytes` describe the mapping created above.
-        libc::munmap(memory, bytes)
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn int81_single_step_matches_cntvct_and_preserves_flags() {
+    use runtime::context::{Gpr, RFLAGS_TF};
+    use runtime::fault::{SynchronousFault, TrapVector};
+
+    for mode in [GuestMode::X86_64, GuestMode::X86] {
+        let request = CompileRequest::new(0x1000)
+            .with_guest_mode(mode)
+            .with_single_instruction();
+        let bytes = &[0xcd, 0x81, 0x31, 0xc0];
+        let output = compile_with(
+            bytes,
+            request,
+            HostFeatures::empty(),
+            windows_counter_options(),
+        );
+        let mut context = GuestContext::default();
+        context.gpr[Gpr::Rax.index()] = u64::MAX;
+        context.gpr[Gpr::Rdx.index()] = u64::MAX;
+        context.gpr[Gpr::Rcx.index()] = 0x1234;
+        let flags = RFLAGS_TF | 0x8d7;
+        context.set_rflags(flags);
+        let before = super::read_host_counter();
+        execute_block(&output, &mut context);
+        let after = super::read_host_counter();
+        assert_eq!(context.runtime.exit.exit_tag(), Some(ExitTag::Fallthrough));
+        assert_eq!(context.runtime.exit.rip, 0x1002);
+        assert_eq!(context.reconstruct_rflags(), flags);
+        assert_eq!(context.gpr[Gpr::Rcx.index()], 0x1234);
+        let rax = context.gpr[Gpr::Rax.index()];
+        let rdx = context.gpr[Gpr::Rdx.index()];
+        let counter = match mode {
+            GuestMode::X86_64 => {
+                assert_eq!(rdx, u64::MAX);
+                rax
+            }
+            GuestMode::X86 => {
+                assert_eq!(rax >> 32, 0);
+                assert_eq!(rdx >> 32, 0);
+                rax | (rdx << 32)
+            }
+        };
+        assert!(
+            (before..=after).contains(&counter),
+            "{mode:?} {before} {counter} {after}"
+        );
+
+        let output = compile_request(bytes, request);
+        let mut context = GuestContext::default();
+        execute_block(&output, &mut context);
+        assert_eq!(context.runtime.exit.exit_tag(), Some(ExitTag::Trap));
+        assert_eq!(context.runtime.exit.rip, 0x1000);
+        assert_eq!(
+            context.runtime.fault,
+            SynchronousFault::exception_with_code(TrapVector::Gp, 0x40a)
+        );
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+fn rdseed_software_fallback_returns_the_helper_result_with_carry_set() {
+    let output = compile_with(
+        &[0x48, 0x0f, 0xc7, 0xf8],
+        CompileRequest::new(0x1000).with_single_instruction(),
+        HostFeatures::NATIVE_RNG | HostFeatures::AVOID_RNDRRS,
+        TranslationOptions::default(),
+    );
+    let helpers = runtime::helpers::HelperTable::default();
+    let mut context = GuestContext::default();
+    context.runtime.helper_table_ptr = core::ptr::from_ref(&helpers) as u64;
+    context.runtime.rng_state = 42;
+    context.set_rflags(0x8d6);
+    execute_block(&output, &mut context);
+    assert_eq!(context.runtime.exit.exit_tag(), Some(ExitTag::Fallthrough));
+    assert_ne!(context.runtime.rng_state, 42);
+    assert_eq!(context.gpr[0], context.runtime.rng_state);
+    assert_eq!(context.arithmetic_flags, 1);
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux", target_os = "android")
+))]
+fn execute_block(output: &super::output::Aarch64CompileOutput, context: &mut GuestContext) {
+    execute_block_with_features(output, context, HostFeatures::empty());
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux", target_os = "android")
+))]
+fn execute_block_with_features(
+    output: &super::output::Aarch64CompileOutput,
+    context: &mut GuestContext,
+    features: HostFeatures,
+) {
+    let platform = runtime::platform::native_platform();
+    let backend = Aarch64Backend::new(features, TranslationOptions::default(), platform);
+    let code = output.code_words();
+    let stubs = backend.shared_code();
+    let stub_offset = core::mem::size_of_val(code).next_multiple_of(16);
+    let size = stub_offset + core::mem::size_of_val(stubs);
+    let memory = (platform.map_exec_region)(size).unwrap_or_else(|| panic!("cannot map JIT code"));
+    let stub_base = memory + stub_offset;
+    (platform.begin_write_window)();
+    unsafe {
+        core::ptr::copy_nonoverlapping(code.as_ptr(), memory as *mut u32, code.len());
+        core::ptr::copy_nonoverlapping(stubs.as_ptr(), stub_base as *mut u32, stubs.len());
+    }
+    (platform.sync_instruction_visibility)(memory, size);
+    (platform.end_write_window)();
+    backend.prepare_guest_context(context, stub_base as u64);
+
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        unsafe extern "C" {
+            fn cross86_run_host_block(entry: usize, context: *mut GuestContext) -> u64;
+        }
+        cross86_run_host_block(memory, context)
     };
-    assert_eq!(unmap, 0);
-    let unmap = unsafe {
-        // SAFETY: `stub_memory` and `stub_bytes` describe the mapping created above.
-        libc::munmap(stub_memory, stub_bytes)
+    #[cfg(not(target_os = "linux"))]
+    let result = unsafe {
+        let entry =
+            core::mem::transmute::<usize, unsafe extern "C" fn(*mut GuestContext) -> u64>(memory);
+        entry(context)
     };
-    assert_eq!(unmap, 0);
+    assert!((platform.unmap_exec_region)(memory, size));
+    assert_eq!(
+        result,
+        runtime::execution::encode_host_exit(),
+        "generated code {code:08x?}"
+    );
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
@@ -8946,6 +9675,179 @@ fn audit_regressions_native_execution_afp_and_performance() {
 }
 
 #[test]
+fn oryon_nep_renames_only_conflicting_scalar_destinations() {
+    let base = HostFeatures::REQUIRED | HostFeatures::AVX | HostFeatures::FMA3;
+    let afp = base | HostFeatures::AFP;
+    let tuning = HostFeatures::AVOID_NEP_FALSE_DEP;
+    let compile = |bytes: &[u8], features| {
+        compile_with(
+            bytes,
+            CompileRequest::new(0x1000),
+            features,
+            TranslationOptions::default(),
+        )
+        .code_words()
+        .to_vec()
+    };
+    let [dst, lhs, rhs, ..] = JIT_ABI.guest.vectors.map(u32::from);
+    let tmp = JIT_ABI.codegen.scratch_vectors.trailing_zeros();
+    let mov = |to, from| enc::orr_vec(1, to, from, from);
+    let check = |bytes: &[u8], original: u32, replacement: &[u32]| {
+        let mut expected = compile(bytes, afp);
+        let index = expected
+            .iter()
+            .position(|&word| word == original)
+            .unwrap_or_else(|| panic!("missing {original:08x} for {bytes:02x?}"));
+        expected.splice(index..=index, replacement.iter().copied());
+        assert_eq!(compile(bytes, afp | tuning), expected, "{bytes:02x?}");
+        assert_eq!(compile(bytes, base | tuning), compile(bytes, base));
+    };
+    for (opcode, encode) in [
+        (0x58, enc::fadd_scalar as fn(u32, u32, u32, u32) -> u32),
+        (0x59, enc::fmul_scalar),
+        (0x5c, enc::fsub_scalar),
+        (0x5d, enc::fmin_scalar),
+        (0x5e, enc::fdiv_scalar),
+        (0x5f, enc::fmax_scalar),
+    ] {
+        for (prefix, size) in [(0xf2, 0), (0xf3, 1)] {
+            check(
+                &[0xc5, prefix, opcode, 0xc0, 0xc3],
+                encode(size, dst, lhs, dst),
+                &[mov(tmp, lhs), encode(size, tmp, tmp, dst), mov(dst, tmp)],
+            );
+            check(
+                &[0xc5, prefix, opcode, 0xc2, 0xc3],
+                encode(size, dst, lhs, rhs),
+                &[mov(dst, lhs), encode(size, dst, dst, rhs)],
+            );
+            check(
+                &[0xc5, prefix, opcode, 0xca, 0xc3],
+                encode(size, lhs, lhs, rhs),
+                &[encode(size, lhs, lhs, rhs)],
+            );
+        }
+    }
+    check(
+        &[0xc5, 0xf2, 0x5e, 0xc0, 0x66, 0x0f, 0xef, 0xc0, 0xc3],
+        enc::fdiv_scalar(0, tmp, lhs, dst),
+        &[mov(tmp, lhs), enc::fdiv_scalar(0, tmp, tmp, dst)],
+    );
+    check(
+        &[0xc4, 0xe2, 0x71, 0x99, 0xc2, 0xc3],
+        enc::fmadd_scalar(0, tmp, dst, rhs, lhs),
+        &[mov(tmp, lhs), enc::fmadd_scalar(0, tmp, dst, rhs, tmp)],
+    );
+    for (bytes, op, width) in [
+        (
+            &[0xc5, 0xf2, 0x51, 0xc0, 0xc3][..],
+            enc::fsqrt_scalar(0, tmp, dst),
+            4,
+        ),
+        (
+            &[0xc5, 0xf2, 0x5a, 0xc0, 0xc3],
+            enc::fcvt_scalar(0, 1, tmp, dst),
+            8,
+        ),
+        (
+            &[0xc4, 0xe3, 0x71, 0x0b, 0xc0, 0x0b, 0xc3],
+            enc::frintz_scalar(1, tmp, dst),
+            8,
+        ),
+    ] {
+        let before = [op, mov(dst, lhs), enc::ins_elem(width, 0, dst, tmp)];
+        let after = [mov(tmp, lhs), op, mov(dst, tmp)];
+        assert!(compile(bytes, afp).windows(3).any(|w| w == before));
+        assert!(compile(bytes, afp | tuning).windows(3).any(|w| w == after));
+    }
+    for bytes in [
+        &[0xc5, 0xf3, 0x2a, 0xc0, 0xc3],
+        &[0xc5, 0xf2, 0x51, 0xc2, 0xc3],
+        &[0xc5, 0xf8, 0x58, 0xc1, 0xc3],
+    ] {
+        assert_eq!(compile(bytes, afp | tuning), compile(bytes, afp));
+    }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    not(feature = "arm64ec-abi-test"),
+    any(target_os = "macos", target_os = "linux", target_os = "android")
+))]
+#[test]
+fn oryon_nep_native_execution_preserves_values_upper_lanes_and_exceptions() {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        const HWCAP2_AFP: u64 = 1 << 20;
+        if unsafe { libc::getauxval(libc::AT_HWCAP2) } & HWCAP2_AFP == 0 {
+            return;
+        }
+    }
+    let afp = HostFeatures::REQUIRED | HostFeatures::AFP | HostFeatures::AVX | HostFeatures::FMA3;
+    let run = |bytes: &[u8], features, input: u64| {
+        let output = compile_with(
+            bytes,
+            CompileRequest::new(0x1000).with_single_instruction(),
+            features,
+            TranslationOptions::default(),
+        );
+        let mut ctx = GuestContext::default();
+        ctx.set_mxcsr(0x1f80);
+        ctx.gpr[0] = 777;
+        ctx.xmm[0] = [0x55; 16];
+        ctx.xmm[0][..8].copy_from_slice(&input.to_le_bytes());
+        ctx.xmm[1] = [0xa5; 16];
+        ctx.xmm[1][..8].copy_from_slice(&0x4028_0000_4140_0000_u64.to_le_bytes());
+        ctx.xmm[2] = [0x33; 16];
+        ctx.xmm[2][..8].copy_from_slice(&0x4000_0000_4000_0000_u64.to_le_bytes());
+        execute_block_with_features(&output, &mut ctx, features);
+        assert_eq!(
+            ctx.runtime.exit.exit_tag(),
+            Some(runtime::execution::ExitTag::Fallthrough)
+        );
+        (ctx.xmm, ctx.mxcsr)
+    };
+    let (xmm, mxcsr) = run(
+        &[0xc5, 0xf2, 0x5e, 0xc0],
+        afp | HostFeatures::AVOID_NEP_FALSE_DEP,
+        0x4010_0000_4080_0000,
+    );
+    assert_eq!(xmm[0][..4], 3.0_f32.to_le_bytes());
+    assert_eq!(xmm[0][4..], xmm[1][4..]);
+    assert_eq!(mxcsr, 0x1f80);
+    let check = |bytes: &[u8], features, input| {
+        let expected = run(bytes, features, input);
+        assert_eq!(
+            run(bytes, features | HostFeatures::AVOID_NEP_FALSE_DEP, input),
+            expected,
+            "{bytes:02x?} {input:016x}"
+        );
+    };
+    for input in [0x4010_0000_4080_0000, 0, 0x7ff0_0000_7f80_0001] {
+        for prefix in [0xf2, 0xf3] {
+            for opcode in [0x58, 0x59, 0x5c, 0x5d, 0x5e, 0x5f, 0x51, 0x5a, 0x2a] {
+                check(&[0xc5, prefix, opcode, 0xc0], afp, input);
+                check(&[0xc5, prefix, opcode, 0xc2], afp, input);
+            }
+        }
+        for opcode in [0x52, 0x53] {
+            check(&[0xc5, 0xf2, opcode, 0xc0], afp, input);
+            check(
+                &[0xc5, 0xf2, opcode, 0xc0],
+                afp | HostFeatures::RPRES,
+                input,
+            );
+        }
+        for opcode in [0x0a, 0x0b] {
+            check(&[0xc4, 0xe3, 0x71, opcode, 0xc0, 0], afp, input);
+        }
+        for opcode in [0x99, 0xa9, 0xb9] {
+            check(&[0xc4, 0xe2, 0x71, opcode, 0xc2], afp, input);
+        }
+    }
+}
+
+#[test]
 fn apple_silicon_fpcr_nep_eliminates_ins_and_preserves_upper_lanes() {
     let bytes = &[
         0xf3, 0x0f, 0x58, 0xc1, // addss xmm0, xmm1
@@ -8979,6 +9881,87 @@ fn apple_silicon_fpcr_nep_eliminates_ins_and_preserves_upper_lanes() {
         with_afp.code_words().len(),
         without_afp.code_words().len()
     );
+}
+
+#[test]
+fn serialize_emits_dsb_ish_then_isb_in_both_tso_modes() {
+    for mode in [GuestMode::X86, GuestMode::X86_64] {
+        let request = CompileRequest::new(0x1000).with_guest_mode(mode);
+        for (features, lfence) in [
+            (HostFeatures::REQUIRED, enc::dmb(0x9)),
+            (
+                HostFeatures::REQUIRED | HostFeatures::HARDWARE_TSO,
+                enc::isb(),
+            ),
+        ] {
+            let output = compile_with(
+                &[0x0f, 0xae, 0xe8, 0x0f, 0x01, 0xe8, 0x89, 0xc3],
+                request,
+                features,
+                TranslationOptions::default()
+                    .with_hardware_tso_enabled(features.contains(HostFeatures::HARDWARE_TSO)),
+            );
+            assert_eq!(output.instruction_count(), 3);
+            assert_eq!(output.guest_end(), 0x1008);
+            assert!(
+                output
+                    .code_words()
+                    .windows(3)
+                    .any(|w| w == [lfence, enc::dsb(0xb), enc::isb()])
+            );
+        }
+    }
+}
+
+#[test]
+fn reserved_group_7_encodings_raise_invalid_opcode() {
+    let backend = Aarch64Backend::new(
+        HostFeatures::empty(),
+        TranslationOptions::default(),
+        runtime::platform::native_platform(),
+    );
+    for mode in [GuestMode::X86, GuestMode::X86_64] {
+        let request = CompileRequest::new(0x1000).with_guest_mode(mode);
+        for modrm in 0xe9..=0xed {
+            let code = Code {
+                rip: 0x1000,
+                bytes: &[0x0f, 0x01, modrm],
+            };
+            assert!(
+                matches!(
+                    backend.compiler().compile(request, &code),
+                    Err(crate::BackendError::InvalidOpcode { rip: 0x1000 })
+                ),
+                "{mode:?} {modrm:02x}"
+            );
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "linux", target_os = "android")
+))]
+#[test]
+fn serialize_advances_rip_and_preserves_registers_and_flags() {
+    for mode in [GuestMode::X86, GuestMode::X86_64] {
+        let request = CompileRequest::new(0x1000)
+            .with_guest_mode(mode)
+            .with_single_instruction();
+        let output = compile_request(&[0x0f, 0x01, 0xe8], request);
+        let mut context = GuestContext::default();
+        context.gpr[0] = 0x1234_5678;
+        context.set_rflags(0xad7);
+        let registers = context.gpr;
+        execute_block(&output, &mut context);
+        assert_eq!(
+            context.runtime.exit.exit_tag(),
+            Some(runtime::execution::ExitTag::Fallthrough)
+        );
+        assert_eq!(context.runtime.exit.rip, 0x1003);
+        assert_eq!(context.gpr, registers);
+        assert_eq!(context.reconstruct_rflags(), 0xad7);
+    }
 }
 
 #[test]

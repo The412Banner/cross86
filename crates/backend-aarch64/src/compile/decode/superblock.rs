@@ -9,7 +9,7 @@ use runtime::code::{CodeRange, CodeVersion};
 use runtime::compile::{CodeSource, CodeValidation, CompileRequest, MemoryOrderOverride};
 use runtime::frontend::GuestMode;
 use runtime::memory::GuestRange;
-use x86_lifter::{BlockEntry, DecodedBlock as LiftBlock, InlinedCall};
+use x86_lifter::{BlockEntry, DecodedBlock as LiftBlock, InlinedCall, SoftwareInterruptAbi};
 
 use crate::config::HostFeatures;
 use crate::shared::error::BackendError;
@@ -66,6 +66,7 @@ pub(in crate::compile) struct DecodedSuperBlock {
     covered_ranges: Vec<GuestRange>,
     cut_at_budget: bool,
     guest_mode: GuestMode,
+    pub(in crate::compile) software_interrupt_abi: SoftwareInterruptAbi,
 }
 
 pub(in crate::compile) enum LiftBlocks<'a> {
@@ -120,7 +121,8 @@ impl DecodedSuperBlock {
                 block.instructions(&self.instructions),
                 block.memory_orders(memory_orders),
                 entry,
-            );
+            )
+            .with_external_fallthrough(block.external_fallthrough());
             if has_inlined {
                 lifted.with_inlined_call(block.inlined_call().map(|index| &inlined_calls[index]))
             } else {
@@ -162,16 +164,7 @@ impl DecodedSuperBlock {
                 }
             }));
             if check_read_only {
-                relax_read_only_loads(
-                    source,
-                    &self.blocks,
-                    &self.entrypoints,
-                    &self.inlined_callees,
-                    &self.instructions,
-                    self.guest_mode,
-                    None,
-                    orders,
-                );
+                relax_read_only_loads(source, self, None, orders);
             }
             return;
         }
@@ -191,16 +184,7 @@ impl DecodedSuperBlock {
             },
         ));
         if check_read_only {
-            relax_read_only_loads(
-                source,
-                &self.blocks,
-                &self.entrypoints,
-                &self.inlined_callees,
-                &self.instructions,
-                self.guest_mode,
-                Some(overrides.as_slice()),
-                orders,
-            );
+            relax_read_only_loads(source, self, Some(overrides.as_slice()), orders);
         }
     }
 
@@ -383,20 +367,23 @@ impl DecodedSuperBlock {
     pub(in crate::compile) fn flow_control(&self, guest_rip: Option<u64>) -> FlowControl {
         guest_rip
             .and_then(|guest_rip| self.instruction(guest_rip))
-            .map_or(FlowControl::Next, Instruction::flow_control)
+            .map_or(FlowControl::Next, |inst| {
+                self.software_interrupt_abi.flow_control(inst)
+            })
     }
 }
 
 fn relax_read_only_loads(
     source: &dyn CodeSource,
-    blocks: &[DecodedBlock],
-    entrypoints: &AddressSet,
-    inlined_callees: &[InlinedCallee],
-    instructions: &[Instruction],
-    mode: GuestMode,
+    decoded: &DecodedSuperBlock,
     overrides: Option<&[MemoryOrderOverride]>,
     orders: &mut [aarch64_ir::MemoryOrder],
 ) {
+    let blocks = &decoded.blocks;
+    let instructions = &decoded.instructions;
+    let inlined_callees = &decoded.inlined_callees;
+    let mode = decoded.guest_mode;
+    let abi = decoded.software_interrupt_abi;
     if blocks.len() <= 1 {
         for block in blocks {
             let mut bases = [None; 16];
@@ -417,14 +404,17 @@ fn relax_read_only_loads(
         let mut entry_bounds = alloc::vec![[None; 16]; blocks.len()];
         let mut initialized = alloc::vec![false; blocks.len()];
         let mut pred_counts = alloc::vec![0_u16; blocks.len()];
-        let is_entry = |block: &DecodedBlock| entrypoints.contains(block.start());
+        let is_entry = |block: &DecodedBlock| decoded.entrypoints.contains(block.start());
         let find_block = |rip: u64| blocks.binary_search_by_key(&rip, DecodedBlock::start).ok();
         for block in blocks {
+            if block.external_fallthrough() {
+                continue;
+            }
             let slice = block.instructions(instructions);
             let Some(last) = slice.last() else {
                 continue;
             };
-            match last.flow_control() {
+            match abi.flow_control(last) {
                 FlowControl::Next => {
                     if let Some(t) = find_block(block.end()) {
                         pred_counts[t] = pred_counts[t].saturating_add(1);
@@ -457,6 +447,9 @@ fn relax_read_only_loads(
             changed = false;
             rounds += 1;
             for (bi, block) in blocks.iter().enumerate() {
+                if block.external_fallthrough() {
+                    continue;
+                }
                 let (mut cur_bases, mut cur_bounds) = if is_entry(block) || pred_counts[bi] == 0 {
                     ([None; 16], [None; 16])
                 } else {
@@ -475,7 +468,7 @@ fn relax_read_only_loads(
                     continue;
                 };
                 let mut targets = [None; 2];
-                match last.flow_control() {
+                match abi.flow_control(last) {
                     FlowControl::Next => targets[0] = find_block(block.end()),
                     FlowControl::UnconditionalBranch if is_near_branch(last.op0_kind()) => {
                         targets[0] = find_block(last.near_branch_target());
@@ -1315,12 +1308,21 @@ fn resolve_memory_order(
 pub(in crate::compile) fn decode_into(
     request: CompileRequest,
     features: HostFeatures,
+    software_interrupt_abi: SoftwareInterruptAbi,
     source: &dyn CodeSource,
     window: &mut Vec<u8>,
     instructions: &mut Vec<Instruction>,
     code: &mut Vec<u8>,
 ) -> Result<DecodedSuperBlock, BackendError> {
-    SuperBlockDecoder::new(request, source, instructions, code, features).decode(window)
+    SuperBlockDecoder::new(
+        request,
+        source,
+        instructions,
+        code,
+        features,
+        software_interrupt_abi,
+    )
+    .decode(window)
 }
 
 #[cfg(test)]
@@ -1333,6 +1335,7 @@ fn decode(
     decode_into(
         request,
         HostFeatures::all(),
+        SoftwareInterruptAbi::Linux,
         source,
         window,
         &mut instructions,
@@ -1367,6 +1370,7 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
         instructions: &'instructions mut Vec<Instruction>,
         code: &'code mut Vec<u8>,
         features: HostFeatures,
+        software_interrupt_abi: SoftwareInterruptAbi,
     ) -> Self {
         instructions.clear();
         code.clear();
@@ -1382,7 +1386,8 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
         };
         let pending = AddressSet::with(request.guest_rip);
         let entrypoints = AddressSet::with(request.guest_rip);
-        let block_decoder = BlockDecoder::new(source, request.guest_mode, features);
+        let block_decoder =
+            BlockDecoder::new(source, request.guest_mode, features, software_interrupt_abi);
         Self {
             request,
             block_decoder,
@@ -1513,7 +1518,6 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
                     }) => {
                         let decode_rip = next.decode_rip;
                         let range_end = next.range.end;
-                        drop(decoder);
                         if let Err(error) = self.block_decoder.fill_window(
                             window,
                             &mut window_len,
@@ -1569,7 +1573,7 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
                     self.primary_range = self.block_decoder.cached_range();
                 }
                 self.min_non_legacy_ip = self.min_non_legacy_ip.min(block_min_non_legacy_ip);
-                self.instruction_count += block.instructions(&self.instructions).len();
+                self.instruction_count += block.instructions(self.instructions).len();
                 self.blocks.insert(insert_idx, block);
                 if self.blocks[insert_idx].stop() == DecodeStop::Budget {
                     self.cut_at_budget = true;
@@ -1603,7 +1607,7 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
         );
         if self.request.code_validation == CodeValidation::None {
             for block in &self.blocks {
-                let Some(last) = block.instructions(&self.instructions).last() else {
+                let Some(last) = block.instructions(self.instructions).last() else {
                     continue;
                 };
                 if last.flow_control() != FlowControl::ConditionalBranch {
@@ -1650,6 +1654,7 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
             covered_ranges,
             cut_at_budget: self.cut_at_budget,
             guest_mode: self.request.guest_mode,
+            software_interrupt_abi: self.block_decoder.software_interrupt_abi,
         })
     }
 
@@ -1672,7 +1677,7 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
         if !self.blocks[index].contains(guest_rip) {
             return false;
         }
-        match self.blocks[index].split(&self.instructions, guest_rip) {
+        match self.blocks[index].split(self.instructions, guest_rip) {
             Some(block) => self.blocks.insert(insert_idx, block),
             None => self.reject(guest_rip),
         }
@@ -1689,7 +1694,7 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
     ) {
         let block = &self.blocks[index];
         let last = block
-            .instructions(&self.instructions)
+            .instructions(self.instructions)
             .last()
             .cloned()
             .unwrap_or_else(|| unreachable!("decoded blocks are non-empty"));
@@ -1706,6 +1711,7 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
                     && (self.request.code_validation != CodeValidation::None
                         || !self.block_decoder.requires_code_validation(next_ip))
                 {
+                    self.blocks[index].end_at_boundary();
                     self.add_successor(next_ip, next_ip);
                 }
             }
@@ -1717,7 +1723,7 @@ impl<'source, 'instructions, 'code> SuperBlockDecoder<'source, 'instructions, 'c
                     self.add_successor(next_ip, target);
                 }
                 FlowControl::UnconditionalBranch if is_near_branch(last.op0_kind()) => {
-                    let source_instructions = block.instructions(&self.instructions).len();
+                    let source_instructions = block.instructions(self.instructions).len();
                     self.add_direct_successor(
                         next_ip,
                         last.near_branch_target(),
@@ -2507,6 +2513,29 @@ mod tests {
         assert_eq!(decoded.instruction_count, 3);
         assert_eq!(decoded.blocks.len(), 2);
         assert!(decoded.entrypoints.contains(0x1005));
+    }
+
+    #[test]
+    fn split_guarded_store_keeps_only_the_head_fallthrough_internal() -> Result<(), BackendError> {
+        let bytes = [0x74, 0x03, 0x90, 0x89, 0x01, 0xeb, 0xfc];
+        let decoded = decode(
+            CompileRequest::new(0x1000).with_code_validation(CodeValidation::Entry),
+            &Code {
+                start: 0x1000,
+                bytes: &bytes,
+            },
+            &mut Vec::new(),
+            Vec::new(),
+        )?;
+        assert_eq!(decoded.blocks.len(), 4);
+        let head = &decoded.blocks[1];
+        let tail = &decoded.blocks[2];
+        assert_eq!((head.start(), head.end()), (0x1002, 0x1003));
+        assert_eq!((tail.start(), tail.end()), (0x1003, 0x1005));
+        assert_eq!(head.stop(), DecodeStop::Boundary);
+        assert_eq!(tail.stop(), DecodeStop::ExternalFallthrough);
+        assert_eq!(decoded.blocks[3].start(), tail.end());
+        Ok(())
     }
 
     #[test]

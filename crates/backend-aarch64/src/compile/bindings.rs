@@ -325,10 +325,10 @@ impl StateBindings for ContextBindings {
 
 const _: () = assert!(GuestContextLayout::X87_TAG == GuestContextLayout::X87_TOP + 1);
 const _: () = assert!(GuestContextLayout::X87_PRECISE_VALID == GuestContextLayout::X87_TOP + 2);
-const _: () = assert!(GuestContextLayout::BYTE_BIT_WEIGHTS % 16 == 0);
-const _: () = assert!(GuestContextLayout::REVERSE_DWORD_INDICES % 16 == 0);
-const _: () = assert!(GuestContextLayout::AES_KEYGEN_SWIZZLE % 16 == 0);
-const _: () = assert!(GuestContextLayout::SHA1_ROUND_CONSTANTS % 16 == 0);
+const _: () = assert!(GuestContextLayout::BYTE_BIT_WEIGHTS.is_multiple_of(16));
+const _: () = assert!(GuestContextLayout::REVERSE_DWORD_INDICES.is_multiple_of(16));
+const _: () = assert!(GuestContextLayout::AES_KEYGEN_SWIZZLE.is_multiple_of(16));
+const _: () = assert!(GuestContextLayout::SHA1_ROUND_CONSTANTS.is_multiple_of(16));
 
 fn state_offset(offset: usize) -> Option<StateOffset> {
     u32::try_from(offset).ok().map(StateOffset::new)

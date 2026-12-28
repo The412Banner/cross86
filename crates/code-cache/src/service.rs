@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::store::{PublishedImageArchive, PublishedImageLog};
+use crate::store::PublishedImageArchive;
+#[cfg(not(windows))]
+use crate::store::PublishedImageLog;
 #[cfg(windows)]
 use crate::windows_archive::WindowsArchiveSection;
 use crate::{
@@ -1112,6 +1114,7 @@ pub struct CacheService {
     #[cfg(windows)]
     shared_image_capacity_bytes: usize,
     image_archive_locks: Arc<[Mutex<()>]>,
+    #[cfg(not(windows))]
     image_archive_quiet_time: Duration,
     load_locks: Arc<[Mutex<()>]>,
     stats: Arc<ServiceStats>,
@@ -1122,7 +1125,7 @@ impl CacheService {
         let memory_capacity_bytes = config
             .memory_capacity_bytes
             .max(config.store.max_artifact_bytes);
-        let store = Arc::new(ArtifactStore::new(config.store.clone())?);
+        let store = Arc::new(ArtifactStore::new(config.store)?);
         let stats = Arc::new(ServiceStats::default());
         let memory = Arc::new(Mutex::new(MemoryCache::new(memory_capacity_bytes)));
         let load_locks: Arc<[Mutex<()>]> = (0..STORE_LOAD_LOCK_COUNT)
@@ -1133,6 +1136,8 @@ impl CacheService {
             .map(|_| Mutex::new(()))
             .collect::<Vec<_>>()
             .into();
+        #[cfg(windows)]
+        let _ = config.image_archive_quiet_time;
         Ok(Self {
             writer: StoreWriter::new(
                 Arc::clone(&store),
@@ -1148,6 +1153,7 @@ impl CacheService {
             #[cfg(windows)]
             shared_image_capacity_bytes: memory_capacity_bytes,
             image_archive_locks,
+            #[cfg(not(windows))]
             image_archive_quiet_time: config.image_archive_quiet_time,
             load_locks,
             stats,
@@ -1725,6 +1731,7 @@ fn describe_archive(image: Digest, archive: &ServedImageArchive) -> Option<Archi
     }
 }
 
+#[cfg(not(windows))]
 fn describe_image_log(image: Digest, log: &PublishedImageLog) -> Option<ArchiveResponse> {
     #[cfg(unix)]
     {

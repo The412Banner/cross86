@@ -197,23 +197,12 @@ impl Arm64EcExtendedContext {
 }
 
 #[repr(C, align(16))]
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EntryFrame {
     pub gpr: [u64; 16],
     pub pstate: u64,
     _reserved: u64,
     pub xmm: [[u8; 16]; 16],
-}
-
-impl Default for EntryFrame {
-    fn default() -> Self {
-        Self {
-            gpr: [0; 16],
-            pstate: 0,
-            _reserved: 0,
-            xmm: [[0; 16]; 16],
-        }
-    }
 }
 
 #[repr(C)]

@@ -313,10 +313,7 @@ fn is_relaxed_mem_word(word: u32) -> bool {
         return false;
     }
     let opc = (word >> 22) & 3;
-    match (size, opc) {
-        (1 | 2 | 3, 0 | 1) | (1, 2 | 3) | (2, 2) => true,
-        _ => false,
-    }
+    matches!((size, opc), (1..=3, 0 | 1) | (1, 2 | 3) | (2, 2))
 }
 
 fn decode_branch26_target(pc: u64, word: u32) -> Option<u64> {
@@ -346,7 +343,7 @@ impl LazyStubRegion {
             return None;
         }
         let rel = target - self.stub_base;
-        if rel % STUB_BYTES != 0 {
+        if !rel.is_multiple_of(STUB_BYTES) {
             return None;
         }
         let idx = (rel / STUB_BYTES) as u32;

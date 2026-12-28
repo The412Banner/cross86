@@ -126,9 +126,9 @@ impl Sha256 {
 
 fn compress_block_scalar(state: &mut [u32; 8], block: &[u8]) {
     let mut w = [0_u32; 64];
-    for i in 0..16 {
+    for (i, slot) in w[..16].iter_mut().enumerate() {
         let o = i * 4;
-        w[i] = u32::from_be_bytes([block[o], block[o + 1], block[o + 2], block[o + 3]]);
+        *slot = u32::from_be_bytes([block[o], block[o + 1], block[o + 2], block[o + 3]]);
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -139,14 +139,14 @@ fn compress_block_scalar(state: &mut [u32; 8], block: &[u8]) {
             .wrapping_add(s1);
     }
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-    for i in 0..64 {
+    for (&k, &word) in K.0.iter().zip(w.iter()) {
         let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
         let ch = (e & f) ^ (!e & g);
         let temp1 = h
             .wrapping_add(s1)
             .wrapping_add(ch)
-            .wrapping_add(K.0[i])
-            .wrapping_add(w[i]);
+            .wrapping_add(k)
+            .wrapping_add(word);
         let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
         let maj = (a & b) ^ (a & c) ^ (b & c);
         let temp2 = s0.wrapping_add(maj);

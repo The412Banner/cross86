@@ -249,21 +249,39 @@ impl<'a, B, F, T> EngineThread<'a, B, F, T> {
         self.pending_code_write.requires_instruction_retry()
     }
 
-    /// Resolve a translated write fault after leaving signal context.
-    ///
-    /// Cache mutation, page protection changes, and retry publication can all
-    /// take locks or allocate, so they deliberately happen in the ordinary
-    /// execution loop rather than the host signal handler.
     pub fn handle_smc_fault(&self, fault_addr: u64) -> bool
     where
         B: Backend,
         F: Frontend,
     {
-        let Some(_result) = self.engine.handle_smc_fault(fault_addr) else {
+        if self.engine.handle_smc_fault(fault_addr).is_none() {
             return false;
-        };
+        }
         self.pending_code_write.request_instruction_retry();
         true
+    }
+
+    pub fn resolve_write_fault(&self, fault_addr: u64, mut wait: impl FnMut()) -> bool
+    where
+        B: Backend,
+        F: Frontend,
+    {
+        use super::invalidation::WriteFault;
+
+        let mut waits = 64;
+        loop {
+            match self.engine.resolve_write_fault(fault_addr) {
+                WriteFault::Retry => {
+                    self.pending_code_write.request_instruction_retry();
+                    return true;
+                }
+                WriteFault::Pending if waits != 0 => {
+                    waits -= 1;
+                    wait();
+                }
+                WriteFault::Pending | WriteFault::Denied => return false,
+            }
+        }
     }
 }
 

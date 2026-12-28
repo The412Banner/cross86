@@ -2023,6 +2023,7 @@ impl LowerCtx<'_, '_, '_> {
             FenceKind::Store => jit!(self.writer(); dmb 0xa_i64)?,
             // x86-TSO permits Store->Load reordering, so MFENCE always emits DMB ISH.
             FenceKind::Full => jit!(self.writer(); dmb 0xb_i64)?,
+            FenceKind::Serialize => jit!(self.writer(); dsb ish; isb)?,
         }
         Ok(())
     }

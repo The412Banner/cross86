@@ -1,6 +1,7 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::ffi::c_void;
+use core::mem::MaybeUninit;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -11,14 +12,17 @@ use runtime::context::{
 use runtime::execution::{ExitRecord, ExitTag, IntegerDivide, LegacyStateFormat};
 use runtime::fault::{ExceptionCause, SynchronousFault, TrapVector};
 use runtime::frontend::FrontendThread;
-use runtime::helpers::{integer_divide, restore_legacy_state, save_legacy_state};
+use runtime::helpers::{
+    integer_divide, legacy_state_written_ranges, restore_legacy_state, save_legacy_state,
+};
 use runtime::{EngineThread, ExecutionResult};
 use spin::Mutex;
 
 use crate::abi::{
-    NativeContext, UnixCallFrame, WOW64_CONTEXT_CONTROL, WOW64_CONTEXT_EXTENDED_REGISTERS,
-    WOW64_CONTEXT_FLOATING_POINT, WOW64_CONTEXT_INTEGER, WOW64_CONTEXT_SEGMENTS, Wow64Context,
-    Wow64FloatingSaveArea,
+    SimulationFrame, UnixCallFrame, WOW64_CONTEXT_ALL, WOW64_CONTEXT_CONTROL,
+    WOW64_CONTEXT_EXTENDED_REGISTERS, WOW64_CONTEXT_FLOATING_POINT, WOW64_CONTEXT_INTEGER,
+    WOW64_CONTEXT_SEGMENTS, WOW64_CONTEXT_XSTATE, Wow64Context, Wow64FloatingSaveArea,
+    XSTATE_MASK_AVX, XStateHeader, YmmHigh,
 };
 use crate::exception::HostException;
 use crate::memory::Wow64Frontend;
@@ -27,10 +31,12 @@ use crate::process::{Backend, Process};
 
 const TLS_CACHED_CALLRET: usize = 15;
 const TLS_THREAD_STATE: usize = 16;
-const TLS_ENTRY_CONTEXT: usize = 18;
-const STALE_WRITE_FAULT_RETRIES: u32 = 64;
+const TLS_THREAD_CONTROL: usize = 17;
 const GUEST_ACTIVE: u32 = 1;
 const PAUSE_REQUESTED: u32 = 2;
+const DEFER_UNIT: u32 = 4;
+const SUSPEND_WAIT_RETRIES: u32 = 5000;
+const TERMINATION_WAIT_RETRIES: u32 = 64;
 
 type JitThread = EngineThread<'static, Backend, Wow64Frontend, Wow64Thread>;
 
@@ -54,11 +60,90 @@ impl FrontendThread for Wow64Thread {
     }
 }
 
+#[derive(Default)]
+struct SuspendState(AtomicU32);
+
+pub(crate) struct SuspendDeferGuard<'a>(&'a AtomicU32);
+
+impl Drop for SuspendDeferGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(DEFER_UNIT, Ordering::Release);
+    }
+}
+
+impl SuspendState {
+    fn try_defer(&self) -> Option<SuspendDeferGuard<'_>> {
+        self.0
+            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |state| {
+                (state != PAUSE_REQUESTED).then_some(state + DEFER_UNIT)
+            })
+            .ok()
+            .map(|_| SuspendDeferGuard(&self.0))
+    }
+
+    fn defer(&self) -> SuspendDeferGuard<'_> {
+        loop {
+            if let Some(guard) = self.try_defer() {
+                return guard;
+            }
+            ntdll::delay(0);
+        }
+    }
+
+    fn enter_guest(&self) {
+        while self
+            .0
+            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |state| {
+                (state != PAUSE_REQUESTED && state & GUEST_ACTIVE == 0)
+                    .then_some(state | GUEST_ACTIVE)
+            })
+            .is_err()
+        {
+            ntdll::delay(0);
+        }
+    }
+
+    fn leave_guest(&self) {
+        self.0.fetch_and(!GUEST_ACTIVE, Ordering::Release);
+    }
+
+    fn pause_requested(&self) -> bool {
+        self.0.load(Ordering::Acquire) & PAUSE_REQUESTED != 0
+    }
+
+    fn suspend(
+        &self,
+        mut retries: u32,
+        mut wait_for_exit: impl FnMut() -> bool,
+        ring: impl Fn(u32),
+        suspend: impl FnOnce() -> crate::abi::NtStatus,
+    ) -> crate::abi::NtStatus {
+        while self.0.fetch_or(PAUSE_REQUESTED, Ordering::AcqRel) & PAUSE_REQUESTED != 0 {
+            if retries == 0 || wait_for_exit() {
+                return crate::abi::STATUS_UNSUCCESSFUL;
+            }
+            retries -= 1;
+        }
+        ring(1);
+        let status = loop {
+            if self.0.load(Ordering::Acquire) == PAUSE_REQUESTED {
+                break suspend();
+            }
+            if retries == 0 || wait_for_exit() {
+                break crate::abi::STATUS_UNSUCCESSFUL;
+            }
+            retries -= 1;
+        };
+        ring(0);
+        self.0.fetch_and(!PAUSE_REQUESTED, Ordering::Release);
+        status
+    }
+}
+
 pub struct ThreadControl {
     handle: ntdll::ThreadHandle,
     doorbell: Mutex<usize>,
-    suspend_lock: Mutex<()>,
-    state: AtomicU32,
+    state: SuspendState,
     suspend_sequence: AtomicU32,
     cross_process_work: AtomicBool,
 }
@@ -68,8 +153,7 @@ impl ThreadControl {
         Self {
             handle,
             doorbell: Mutex::new(0),
-            suspend_lock: Mutex::new(()),
-            state: AtomicU32::new(0),
+            state: SuspendState::default(),
             suspend_sequence: AtomicU32::new(0),
             cross_process_work: AtomicBool::new(false),
         }
@@ -77,24 +161,6 @@ impl ThreadControl {
 
     fn bind(&self, doorbell: *mut u32) {
         *self.doorbell.lock() = doorbell as usize;
-    }
-
-    fn enter_guest(&self) {
-        while self
-            .state
-            .compare_exchange(0, GUEST_ACTIVE, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            ntdll::delay(0);
-        }
-    }
-
-    fn leave_guest(&self) {
-        self.state.fetch_and(!GUEST_ACTIVE, Ordering::Release);
-    }
-
-    fn pause_requested(&self) -> bool {
-        self.state.load(Ordering::Acquire) & PAUSE_REQUESTED != 0
     }
 
     pub(crate) fn has_exited(&self, timeout: i64) -> bool {
@@ -109,20 +175,33 @@ impl ThreadControl {
         self.suspend_sequence.fetch_add(1, Ordering::Release);
     }
 
-    fn suspend(&self, target: crate::abi::Handle, count: *mut u32) -> crate::abi::NtStatus {
-        let _suspend = self.suspend_lock.lock();
-        self.state.fetch_or(PAUSE_REQUESTED, Ordering::AcqRel);
-        self.set_doorbell(1);
-        // A normal exit and an interrupt both publish the CPU area before
-        // clearing GUEST_ACTIVE. Watch the thread object as it can also exit.
-        while self.state.load(Ordering::Acquire) & GUEST_ACTIVE != 0 && !self.has_exited(-10_000) {}
-        let status = ntdll::suspend_thread(target, count);
-        if status >= 0 {
-            self.note_suspend();
-        }
-        self.set_doorbell(0);
-        self.state.fetch_and(!PAUSE_REQUESTED, Ordering::Release);
-        status
+    fn suspend(
+        &self,
+        target: crate::abi::Handle,
+        count: *mut u32,
+        retries: u32,
+    ) -> crate::abi::NtStatus {
+        self.state.suspend(
+            retries,
+            || self.has_exited(-10_000),
+            |value| self.set_doorbell(value),
+            || {
+                let status = ntdll::suspend_thread(target, count);
+                if status == crate::abi::STATUS_SUCCESS {
+                    self.note_suspend();
+                    if !self.handle.confirm_suspended() {
+                        self.handle.resume();
+                        return crate::abi::STATUS_UNSUCCESSFUL;
+                    }
+                }
+                status
+            },
+        )
+    }
+
+    pub(crate) fn suspend_for_termination(&self) -> bool {
+        self.suspend(self.handle.raw(), ptr::null_mut(), TERMINATION_WAIT_RETRIES)
+            == crate::abi::STATUS_SUCCESS
     }
 
     fn set_doorbell(&self, value: u32) {
@@ -136,6 +215,7 @@ impl ThreadControl {
 }
 
 pub struct ThreadState {
+    pub(crate) last_smc_restore: u64,
     control: Arc<ThreadControl>,
     runner: JitThread,
     pub context: Box<GuestContext>,
@@ -160,6 +240,7 @@ impl ThreadState {
         context.backend.xcr0 = process.cpuid.xgetbv_xcr0();
         control.bind(&mut context.runtime.scratch.interrupt_doorbell);
         Self {
+            last_smc_restore: 0,
             control,
             runner,
             context,
@@ -167,7 +248,17 @@ impl ThreadState {
         }
     }
 
-    pub fn load(&mut self, source: &Wow64Context) {
+    fn load_cpu_area(&mut self) -> bool {
+        let Some(area) = ntdll::current_cpu_area() else {
+            return false;
+        };
+        let ymm = unsafe { Wow64Context::xstate(area.as_ptr()) }
+            .map(|(header, _)| unsafe { read_ymm(header) });
+        self.load(unsafe { area.as_ref() }, ymm);
+        true
+    }
+
+    pub fn load(&mut self, source: &Wow64Context, ymm: Option<YmmHigh>) {
         let flags = source.context_flags;
         if flags & WOW64_CONTEXT_INTEGER == WOW64_CONTEXT_INTEGER {
             self.context.gpr[Gpr::Rax.index()] = u64::from(source.eax);
@@ -194,12 +285,13 @@ impl ThreadState {
             self.context.gs_base = 0;
             self.context.segment_base_dirty = 0;
         }
-        load_floating_state(&mut self.context, source, flags);
+        load_floating_state(&mut self.context, source, ymm);
         self.context.runtime.fault = Default::default();
         self.host_exception = None;
     }
 
-    pub fn store(&mut self, target: &mut Wow64Context) {
+    pub unsafe fn store(&mut self, buffer: *mut Wow64Context) {
+        let target = unsafe { &mut *buffer };
         let flags = target.context_flags;
         if flags & WOW64_CONTEXT_INTEGER == WOW64_CONTEXT_INTEGER {
             target.eax = self.context.gpr[Gpr::Rax.index()] as u32;
@@ -223,28 +315,16 @@ impl ThreadState {
             target.seg_es = u32::from(self.context.es);
             target.seg_ds = u32::from(self.context.ds);
         }
-        store_floating_state(&mut self.context, target, flags);
+        unsafe { store_floating_state(&mut self.context, buffer) };
     }
 
-    fn settle_write_fault(&self, fault_addr: u64) -> bool {
-        for _ in 0..STALE_WRITE_FAULT_RETRIES {
-            ntdll::delay(0);
-            if self.runner.handle_smc_fault(fault_addr) || ntdll::is_writable_memory(fault_addr) {
-                return true;
-            }
-        }
-        false
-    }
-
-    pub fn simulate(&mut self, entry: *mut NativeContext) {
-        // Native dispatch may re-enter after abandoning an earlier JIT frame.
-        self.control.leave_guest();
-        self.control.enter_guest();
-        let Some(cpu_area) = ntdll::current_cpu_area() else {
-            self.control.leave_guest();
+    pub fn simulate(&mut self, entry: &mut SimulationFrame) {
+        self.control.state.leave_guest();
+        self.control.state.enter_guest();
+        if !self.load_cpu_area() {
+            self.control.state.leave_guest();
             return;
-        };
-        self.load(cpu_area);
+        }
         unsafe {
             write_tls(
                 TLS_CACHED_CALLRET,
@@ -252,10 +332,9 @@ impl ThreadState {
             );
         }
         loop {
-            if self.control.pause_requested() {
+            if self.control.state.pause_requested() {
                 break;
             }
-            set_entry_context(entry);
             self.host_exception = None;
             let code_write_retry = self.runner.code_write_retry_pending();
             let trap_flag_single_step = self.context.rflags_system & RFLAGS_TF != 0;
@@ -282,11 +361,14 @@ impl ThreadState {
                 break;
             }
         }
-        set_entry_context(entry);
         self.publish_context();
-        self.control.leave_guest();
+        self.control.state.leave_guest();
         if self.context.runtime.fault.is_generated() {
-            crate::exception::raise_guest_fault();
+            crate::exception::raise_guest_fault(
+                entry,
+                &mut self.context,
+                self.host_exception.take(),
+            );
         }
     }
 
@@ -337,12 +419,6 @@ impl ThreadState {
                 let Some(fault) = synchronous_fault else {
                     return false;
                 };
-                if crate::exception::is_fast_fail(fault) {
-                    self.context.rip = exit.rip;
-                    self.publish_context();
-                    self.control.leave_guest();
-                    crate::exception::raise_fast_fail(&self.context);
-                }
                 self.context.rip = if crate::exception::is_debug_service_trap(fault) {
                     exit.rip.wrapping_add(u64::from(exit.reserved.max(2)) + 1)
                 } else {
@@ -354,20 +430,10 @@ impl ThreadState {
             }
             Some(ExitTag::WriteFault) => {
                 self.context.runtime.exit = exit;
-                let handled = self.runner.handle_smc_fault(exit.arg0)
-                    || ntdll::is_writable_memory(exit.arg0)
-                    || (self.runner.shared().smc_protect_pending(exit.arg0)
-                        && self.settle_write_fault(exit.arg0));
-                if handled {
-                    if !self.runner.code_write_retry_pending() {
-                        let writable = process()
-                            .engine
-                            .query_memory_perms(exit.arg0)
-                            .is_ok_and(|perms| perms.contains(runtime::memory::MemoryPerms::WRITE));
-                        if writable {
-                            self.runner.pending_code_write().request_instruction_retry();
-                        }
-                    }
+                if self
+                    .runner
+                    .resolve_write_fault(exit.arg0, || ntdll::delay(0))
+                {
                     self.context.runtime.fault = Default::default();
                     self.host_exception = None;
                     return true;
@@ -416,11 +482,7 @@ impl ThreadState {
             let result =
                 unsafe { dispatch(frame.handle, frame.id, frame.args as usize as *mut c_void) };
             self.resume_from_system_service(suspend_sequence);
-            if self.context.rip == entry {
-                self.context.gpr[Gpr::Rax.index()] = result;
-                self.context.gpr[Gpr::Rsp.index()] = u64::from(return_stack);
-                self.context.rip = u64::from(return_ip);
-            }
+            complete_syscall(&mut self.context, entry, result, return_stack, return_ip);
             return true;
         }
 
@@ -452,44 +514,47 @@ impl ThreadState {
         if status == 0
             && let Some(args) = query
         {
+            let _defer = self.control.state.defer();
             crate::memory::unmask_query(&process.engine, args[1], args[3]);
         }
         if process.bnet_force_x86.is_active() {
+            let _defer = self.control.state.defer();
             status = process
                 .bnet_force_x86
                 .after_syscall(number, u64::from(args_addr), status);
         }
-        let result = u64::from(status);
         self.resume_from_system_service(suspend_sequence);
 
-        if self.context.rip == entry {
-            self.context.gpr[Gpr::Rax.index()] = result;
-            self.context.gpr[Gpr::Rsp.index()] = u64::from(return_stack);
-            self.context.rip = u64::from(return_ip);
-        }
+        complete_syscall(
+            &mut self.context,
+            entry,
+            u64::from(status),
+            return_stack,
+            return_ip,
+        );
         true
     }
 
     fn publish_context(&mut self) {
-        if let Some(cpu_area) = ntdll::current_cpu_area() {
-            cpu_area.context_flags = crate::abi::WOW64_CONTEXT_ALL;
-            self.store(cpu_area);
+        if let Some(mut cpu_area) = ntdll::current_cpu_area() {
+            unsafe {
+                prepare_cpu_area(cpu_area.as_mut());
+                self.store(cpu_area.as_ptr());
+            }
         }
     }
 
     fn leave_for_system_service(&mut self) -> u32 {
         let sequence = self.control.suspend_sequence.load(Ordering::Acquire);
         self.publish_context();
-        self.control.leave_guest();
+        self.control.state.leave_guest();
         sequence
     }
 
     fn resume_from_system_service(&mut self, sequence: u32) {
-        self.control.enter_guest();
-        if self.control.suspend_sequence.load(Ordering::Acquire) != sequence
-            && let Some(cpu_area) = ntdll::current_cpu_area()
-        {
-            self.load(cpu_area);
+        self.control.state.enter_guest();
+        if self.control.suspend_sequence.load(Ordering::Acquire) != sequence {
+            self.load_cpu_area();
         }
     }
 
@@ -507,17 +572,54 @@ impl Drop for ThreadState {
     }
 }
 
-fn load_floating_state(context: &mut GuestContext, source: &Wow64Context, flags: u32) {
+fn complete_syscall(
+    context: &mut GuestContext,
+    entry: u64,
+    result: u64,
+    return_stack: u32,
+    return_ip: u32,
+) {
+    if context.rip == entry {
+        context.gpr[Gpr::Rax.index()] = u64::from(result as u32);
+        context.gpr[Gpr::Rsp.index()] = u64::from(return_stack);
+        context.rip = u64::from(return_ip);
+    }
+}
+
+fn prepare_cpu_area(cpu_area: &mut Wow64Context) {
+    cpu_area.context_flags = WOW64_CONTEXT_ALL | (cpu_area.context_flags & WOW64_CONTEXT_XSTATE);
+}
+
+pub unsafe fn read_ymm(header: *const XStateHeader) -> YmmHigh {
+    if unsafe { ptr::addr_of!((*header).mask).read_unaligned() } & XSTATE_MASK_AVX == 0 {
+        return [[0; 16]; 8];
+    }
+    unsafe { header.add(1).cast::<YmmHigh>().read() }
+}
+
+#[repr(C, align(16))]
+struct AlignedFx([u8; 512]);
+
+fn load_floating_state(context: &mut GuestContext, source: &Wow64Context, ymm: Option<YmmHigh>) {
+    if source.has_xstate()
+        && let Some(ymm) = ymm
+    {
+        for (index, value) in ymm.into_iter().enumerate() {
+            context.set_ymm_hi_value(index, value);
+        }
+    }
+    let flags = source.context_flags;
     let has_fp = flags & WOW64_CONTEXT_FLOATING_POINT == WOW64_CONTEXT_FLOATING_POINT;
     let has_ext = flags & WOW64_CONTEXT_EXTENDED_REGISTERS == WOW64_CONTEXT_EXTENDED_REGISTERS;
     if has_ext {
+        let mut aligned = MaybeUninit::<AlignedFx>::uninit();
+        let mut fx = ptr::addr_of!(source.extended_registers);
+        if !fx.cast::<AlignedFx>().is_aligned() {
+            unsafe { ptr::copy_nonoverlapping(fx, aligned.as_mut_ptr().cast(), 1) };
+            fx = aligned.as_ptr().cast();
+        }
         unsafe {
-            restore_legacy_state(
-                context,
-                ptr::addr_of!(source.extended_registers) as u64,
-                LegacyStateFormat::Fx,
-                8,
-            );
+            restore_legacy_state(context, fx as u64, LegacyStateFormat::Fx, 8);
         }
     } else if has_fp {
         let mut fsave = [0_u8; 108];
@@ -595,17 +697,37 @@ fn derive_float_save_from_fx(
     })
 }
 
-fn store_floating_state(context: &mut GuestContext, target: &mut Wow64Context, flags: u32) {
+unsafe fn store_floating_state(context: &mut GuestContext, buffer: *mut Wow64Context) {
+    if let Some((header, _)) = unsafe { Wow64Context::xstate(buffer) } {
+        let header = header.cast_mut();
+        let ymm: YmmHigh = core::array::from_fn(|index| context.ymm_hi_value(index));
+        unsafe {
+            header.add(1).cast::<YmmHigh>().write(ymm);
+            if ymm != [[0; 16]; 8] {
+                let mask = ptr::addr_of_mut!((*header).mask);
+                mask.write_unaligned(mask.read_unaligned() | XSTATE_MASK_AVX);
+            }
+        }
+    }
+    let target = unsafe { &mut *buffer };
+    let flags = target.context_flags;
     let has_fp = flags & WOW64_CONTEXT_FLOATING_POINT == WOW64_CONTEXT_FLOATING_POINT;
     let has_ext = flags & WOW64_CONTEXT_EXTENDED_REGISTERS == WOW64_CONTEXT_EXTENDED_REGISTERS;
     if has_ext {
+        let mut aligned = MaybeUninit::<AlignedFx>::uninit();
+        let output = target.extended_registers.as_mut_ptr();
+        let fx = if output.cast::<AlignedFx>().is_aligned() {
+            output
+        } else {
+            aligned.as_mut_ptr().cast()
+        };
         unsafe {
-            save_legacy_state(
-                context,
-                ptr::addr_of_mut!(target.extended_registers) as u64,
-                LegacyStateFormat::Fx,
-                8,
-            );
+            save_legacy_state(context, fx as u64, LegacyStateFormat::Fx, 8);
+        }
+        if fx != output {
+            for &(start, end) in legacy_state_written_ranges(LegacyStateFormat::Fx, 8).as_slice() {
+                unsafe { ptr::copy_nonoverlapping(fx.add(start), output.add(start), end - start) };
+            }
         }
         if has_fp
             && let Some(float_save) = derive_float_save_from_fx(context, &target.extended_registers)
@@ -653,16 +775,16 @@ pub fn initialize_current() -> *mut ThreadState {
         ntdll::terminate_process(0xe086_0001);
     };
     let mut state = Box::new(ThreadState::new(process, handle));
-    if let Some(cpu_area) = ntdll::current_cpu_area() {
-        state.load(cpu_area);
-    }
+    state.load_cpu_area();
     let id = ntdll::current_thread_id();
     let control = Arc::clone(&state.control);
-    if !process.register_thread(id, control, ptr::from_mut(&mut *state)) {
+    let _defer = control.state.defer();
+    if !process.register_thread(id, Arc::clone(&control), ptr::from_mut(&mut *state)) {
         return ptr::null_mut();
     }
     let state = Box::into_raw(state);
     unsafe {
+        write_tls(TLS_THREAD_CONTROL, Arc::as_ptr(&control) as usize);
         write_tls(TLS_THREAD_STATE, state as usize);
         write_tls(TLS_CACHED_CALLRET, 0);
     }
@@ -674,46 +796,35 @@ pub fn current() -> Option<&'static mut ThreadState> {
     unsafe { state.as_mut() }
 }
 
+pub(crate) fn current_control() -> Option<&'static ThreadControl> {
+    if crate::process::get().is_none() || ntdll::current_teb().is_null() {
+        return None;
+    }
+    let control = unsafe { read_tls(TLS_THREAD_CONTROL) } as *const ThreadControl;
+    unsafe { control.as_ref() }
+}
+
+#[must_use]
+pub(crate) fn defer_suspend() -> Option<SuspendDeferGuard<'static>> {
+    current_control().map(|control| control.state.defer())
+}
+
 pub fn suspend(target: crate::abi::Handle, count: *mut u32) -> crate::abi::NtStatus {
     let Ok(id) = ntdll::thread_id(target) else {
         return crate::abi::STATUS_UNSUCCESSFUL;
     };
+    if id == ntdll::current_thread_id() {
+        if let Some(control) = current_control() {
+            control.note_suspend();
+        }
+        return ntdll::suspend_thread(target, count);
+    }
+    let defer = defer_suspend();
     let Some(control) = crate::process::get().and_then(|process| process.thread_control(id)) else {
+        drop(defer);
         return ntdll::suspend_thread(target, count);
     };
-    if id == ntdll::current_thread_id() {
-        control.note_suspend();
-        return ntdll::suspend_thread(target, count);
-    }
-    control.suspend(target, count)
-}
-
-pub struct EntryContextGuard {
-    previous: *mut NativeContext,
-}
-
-impl Drop for EntryContextGuard {
-    fn drop(&mut self) {
-        set_entry_context(self.previous);
-    }
-}
-
-/// Keep the enclosing simulation frame across reentrant Wine callbacks.
-#[must_use]
-pub fn enter_context(context: *mut NativeContext) -> EntryContextGuard {
-    let previous = entry_context();
-    set_entry_context(context);
-    EntryContextGuard { previous }
-}
-
-pub fn set_entry_context(context: *mut NativeContext) {
-    unsafe {
-        write_tls(TLS_ENTRY_CONTEXT, context as usize);
-    }
-}
-
-pub fn entry_context() -> *mut NativeContext {
-    unsafe { read_tls(TLS_ENTRY_CONTEXT) as *mut NativeContext }
+    control.suspend(target, count, SUSPEND_WAIT_RETRIES)
 }
 
 fn process() -> &'static Process {
@@ -741,6 +852,288 @@ unsafe fn write_tls(index: usize, value: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::abi::{STATUS_UNSUCCESSFUL, WOW64_CONTEXT_XSTATE_BIT, Wow64ExtendedContext};
+
+    #[test]
+    fn uninitialized_callbacks_have_no_suspend_control() {
+        assert!(current_control().is_none());
+    }
+
+    #[test]
+    fn suspend_waits_for_nested_callbacks_and_closes_the_entry_race() {
+        extern crate std;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let state = SuspendState::default();
+        let outer = state.try_defer().unwrap_or_else(|| panic!("first entry"));
+        let (tx, rx) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let timeout = Duration::from_secs(3);
+        std::thread::scope(|scope| {
+            let state = &state;
+            scope.spawn(move || {
+                let status = state.suspend(
+                    3,
+                    || {
+                        assert!(tx.send(2).is_ok());
+                        assert!(wait.recv_timeout(timeout).is_ok());
+                        false
+                    },
+                    |value| assert!(tx.send(value).is_ok()),
+                    || {
+                        assert!(state.try_defer().is_none());
+                        assert!(tx.send(3).is_ok());
+                        crate::abi::STATUS_SUCCESS
+                    },
+                );
+                assert_eq!(status, crate::abi::STATUS_SUCCESS);
+            });
+            assert_eq!(rx.recv_timeout(timeout), Ok(1));
+            assert_eq!(rx.recv_timeout(timeout), Ok(2));
+            let inner = state.try_defer().unwrap_or_else(|| panic!("nested entry"));
+            drop(inner);
+            assert!(resume.send(()).is_ok());
+            assert_eq!(rx.recv_timeout(timeout), Ok(2));
+            drop(outer);
+            assert!(resume.send(()).is_ok());
+            assert_eq!(rx.recv_timeout(timeout), Ok(3));
+            assert_eq!(rx.recv_timeout(timeout), Ok(0));
+        });
+        assert!(!state.pause_requested());
+        assert!(state.try_defer().is_some());
+        assert_eq!(state.suspend(0, || panic!(), |_| {}, || 42), 42);
+    }
+
+    #[test]
+    fn suspend_waits_for_guest_and_callback_and_recovers_from_exit_or_timeout() {
+        let state = SuspendState(AtomicU32::new(GUEST_ACTIVE));
+        let mut nested = None;
+        let mut waits = 0;
+        let status = state.suspend(
+            2,
+            || {
+                waits += 1;
+                if waits == 1 {
+                    nested = state.try_defer();
+                    assert!(nested.is_some());
+                    state.leave_guest();
+                } else {
+                    drop(nested.take());
+                }
+                false
+            },
+            |_| {},
+            || 42,
+        );
+        assert_eq!((status, waits), (42, 2));
+        let _guard = state
+            .try_defer()
+            .unwrap_or_else(|| panic!("callback entry"));
+        for exited in [true, false] {
+            let mut waits = 0;
+            let doorbell = AtomicU32::new(0);
+            let status = state.suspend(
+                3,
+                || {
+                    waits += 1;
+                    exited
+                },
+                |value| doorbell.store(value, Ordering::Relaxed),
+                || panic!("suspended a protected thread"),
+            );
+            assert_eq!(status, STATUS_UNSUCCESSFUL);
+            assert_eq!(waits, if exited { 1 } else { 3 });
+            assert_eq!(doorbell.load(Ordering::Relaxed), 0);
+            assert!(!state.pause_requested());
+        }
+    }
+
+    #[test]
+    fn a_second_suspender_cannot_cancel_the_first_pause() {
+        let state = SuspendState::default();
+        let status = state.suspend(
+            0,
+            || panic!(),
+            |_| {},
+            || {
+                assert_eq!(
+                    state.suspend(1, || false, |_| panic!(), || panic!()),
+                    STATUS_UNSUCCESSFUL
+                );
+                assert!(state.pause_requested());
+                assert!(state.try_defer().is_none());
+                STATUS_UNSUCCESSFUL
+            },
+        );
+        assert_eq!(status, STATUS_UNSUCCESSFUL);
+        assert!(state.try_defer().is_some());
+    }
+
+    fn load_saved_state(guest: &mut GuestContext, saved: &Wow64ExtendedContext) {
+        let ymm = unsafe { Wow64Context::xstate(saved.as_ptr()) }
+            .map(|(header, _)| unsafe { read_ymm(header) });
+        load_floating_state(guest, &saved.context, ymm);
+    }
+
+    #[test]
+    fn syscall_return_zero_extends_status_and_respects_redirected_execution() {
+        let mut guest = GuestContext::default();
+        guest.rip = 0x1234;
+        let status = STATUS_UNSUCCESSFUL as u64;
+        assert_eq!(status, 0xffff_ffff_c000_0001);
+        complete_syscall(&mut guest, 0x1234, status, 0xffff_fffc, 0x8000_1000);
+        assert_eq!(guest.gpr[Gpr::Rax.index()], 0xc000_0001);
+        assert_eq!(guest.gpr[Gpr::Rsp.index()], 0xffff_fffc);
+        assert_eq!(guest.rip, 0x8000_1000);
+        complete_syscall(&mut guest, 0x1234, 0, 0, 0);
+        assert_eq!(guest.gpr[Gpr::Rax.index()], 0xc000_0001);
+        assert_eq!(guest.gpr[Gpr::Rsp.index()], 0xffff_fffc);
+        assert_eq!(guest.rip, 0x8000_1000);
+    }
+
+    #[test]
+    fn xstate_roundtrips_only_eight_logical_ymm_halves_with_partial_flags() {
+        for flags in [
+            WOW64_CONTEXT_XSTATE,
+            WOW64_CONTEXT_FLOATING_POINT | WOW64_CONTEXT_XSTATE,
+            WOW64_CONTEXT_EXTENDED_REGISTERS | WOW64_CONTEXT_XSTATE,
+            WOW64_CONTEXT_ALL | WOW64_CONTEXT_XSTATE,
+        ] {
+            let mut saved = Wow64ExtendedContext::new(Wow64Context {
+                context_flags: flags,
+                extended_registers: [0xaa; 512],
+                ..Wow64Context::default()
+            });
+            saved.xstate.header.mask = 0x80;
+            saved.xstate.header.compaction_mask = (1 << 63) | XSTATE_MASK_AVX;
+            saved.xstate.ymm.fill([0xee; 16]);
+            let mut guest = GuestContext::default();
+            guest.set_ymm_hi_values(core::array::from_fn(|i| [i as u8 + 1; 16]));
+            guest.ymm_hi_zero_bits = 1 << 3;
+            guest.xmm[0] = [0x55; 16];
+            guest.set_mxcsr(0x1f80);
+
+            unsafe { store_floating_state(&mut guest, saved.as_mut_ptr()) };
+            let expected: YmmHigh = core::array::from_fn(|i| guest.ymm_hi_value(i));
+            assert_eq!(saved.xstate.header.mask, 0x80 | XSTATE_MASK_AVX);
+            assert_eq!(
+                saved.xstate.header.compaction_mask,
+                (1 << 63) | XSTATE_MASK_AVX
+            );
+            assert_eq!(saved.xstate.ymm[..8], expected);
+            assert_eq!(saved.xstate.ymm[3], [0; 16]);
+            assert_eq!(saved.xstate.ymm[8..], [[0xee; 16]; 8]);
+            let has_fx =
+                flags & WOW64_CONTEXT_EXTENDED_REGISTERS == WOW64_CONTEXT_EXTENDED_REGISTERS;
+            let untouched = if has_fx { 0x120 } else { 0 };
+            assert!(
+                saved.context.extended_registers[untouched..]
+                    .iter()
+                    .all(|&byte| byte == 0xaa)
+            );
+
+            let mut restored = GuestContext::default();
+            restored.set_ymm_hi_values([[0xcc; 16]; 16]);
+            restored.ymm_hi_zero_bits = 0x1ff;
+            restored.xmm[0] = [0xbb; 16];
+            load_saved_state(&mut restored, &saved);
+            assert_eq!(restored.ymm_hi_values()[..8], expected);
+            assert_eq!(restored.ymm_hi[8..], [[0xcc; 16]; 8]);
+            assert_eq!(restored.ymm_hi_zero_bits, 1 << 8);
+            assert_eq!(
+                restored.xmm[0],
+                if has_fx { [0x55; 16] } else { [0xbb; 16] }
+            );
+        }
+    }
+
+    #[test]
+    fn missing_avx_mask_clears_ymm_and_zero_store_preserves_mask() {
+        let mut saved = Wow64ExtendedContext::new(Wow64Context {
+            context_flags: WOW64_CONTEXT_XSTATE,
+            ..Wow64Context::default()
+        });
+        saved.xstate.header.mask = 2;
+        saved.xstate.ymm.fill([0xff; 16]);
+        let mut guest = GuestContext::default();
+        guest.set_ymm_hi_values([[0xbb; 16]; 16]);
+        load_saved_state(&mut guest, &saved);
+        assert_eq!(guest.ymm_hi_values()[..8], [[0; 16]; 8]);
+        assert_eq!(guest.ymm_hi_values()[8..], [[0xbb; 16]; 8]);
+        for mask in [2, 2 | XSTATE_MASK_AVX] {
+            saved.xstate.header.mask = mask;
+            saved.xstate.ymm.fill([0xff; 16]);
+            unsafe { store_floating_state(&mut guest, saved.as_mut_ptr()) };
+            assert_eq!(saved.xstate.header.mask, mask);
+            assert_eq!(saved.xstate.ymm[..8], [[0; 16]; 8]);
+            assert_eq!(saved.xstate.ymm[8..], [[0xff; 16]; 8]);
+        }
+    }
+
+    #[test]
+    fn plain_context_has_no_suffix_and_publication_preserves_xstate_selection() {
+        let mut guest = GuestContext::default();
+        guest.set_ymm_hi_values([[0x45; 16]; 16]);
+        for flags in [
+            0,
+            WOW64_CONTEXT_XSTATE_BIT,
+            WOW64_CONTEXT_INTEGER,
+            WOW64_CONTEXT_ALL,
+        ] {
+            let mut plain = Wow64Context {
+                context_flags: flags,
+                ..Wow64Context::default()
+            };
+            assert!(unsafe { Wow64Context::xstate(&plain) }.is_none());
+            unsafe { store_floating_state(&mut guest, &mut plain) };
+            load_floating_state(&mut guest, &plain, None);
+            assert_eq!(guest.ymm_hi_values(), [[0x45; 16]; 16]);
+        }
+        let mut plain = Wow64Context::default();
+        prepare_cpu_area(&mut plain);
+        assert_eq!(plain.context_flags, WOW64_CONTEXT_ALL);
+        let mut extended = Wow64ExtendedContext::new(Wow64Context {
+            context_flags: WOW64_CONTEXT_XSTATE | 0x8000_0000,
+            ..Wow64Context::default()
+        });
+        prepare_cpu_area(&mut extended.context);
+        assert_eq!(
+            extended.context.context_flags,
+            WOW64_CONTEXT_ALL | WOW64_CONTEXT_XSTATE
+        );
+        unsafe { store_floating_state(&mut guest, extended.as_mut_ptr()) };
+        assert_eq!(extended.xstate.ymm[..8], [[0x45; 16]; 8]);
+    }
+
+    #[test]
+    fn truncated_or_out_of_range_xstate_leaves_both_sides_unchanged() {
+        let mut saved = Wow64ExtendedContext::new(Wow64Context {
+            context_flags: WOW64_CONTEXT_XSTATE,
+            ..Wow64Context::default()
+        });
+        saved.xstate.header.mask = XSTATE_MASK_AVX;
+        saved.xstate.ymm.fill([0x44; 16]);
+        let mut guest = GuestContext::default();
+        guest.set_ymm_hi_values([[0x99; 16]; 16]);
+        let valid = saved.ex;
+        for (offset, length) in [
+            (valid.xstate.offset, 0),
+            (valid.xstate.offset, 0xbf),
+            (-4, 0xc0),
+            (16, 0xc0),
+            (valid.xstate.offset + 1, valid.xstate.length),
+            (i32::MAX, u32::MAX),
+        ] {
+            saved.ex.xstate.offset = offset;
+            saved.ex.xstate.length = length;
+            load_saved_state(&mut guest, &saved);
+            assert_eq!(guest.ymm_hi_values(), [[0x99; 16]; 16]);
+            unsafe { store_floating_state(&mut guest, saved.as_mut_ptr()) };
+            assert_eq!(saved.xstate.ymm, [[0x44; 16]; 16]);
+            assert_eq!(saved.xstate.header.mask, XSTATE_MASK_AVX);
+        }
+    }
 
     #[test]
     fn floating_point_only_context_preserves_xmm_and_roundtrips_x87() {
@@ -756,7 +1149,7 @@ mod tests {
         let mut saved = Wow64Context::default();
         saved.context_flags = WOW64_CONTEXT_FLOATING_POINT;
         saved.extended_registers = [0xff; 512];
-        store_floating_state(&mut guest, &mut saved, WOW64_CONTEXT_FLOATING_POINT);
+        unsafe { store_floating_state(&mut guest, &mut saved) };
 
         assert_eq!(guest.fp_control, 0x027f);
         assert_eq!(guest.x87_top, 7);
@@ -768,7 +1161,7 @@ mod tests {
         let mut restored = GuestContext::default();
         restored.xmm[0] = [0x5a; 16];
         restored.set_mxcsr(0x1f80);
-        load_floating_state(&mut restored, &saved, WOW64_CONTEXT_FLOATING_POINT);
+        load_floating_state(&mut restored, &saved, None);
 
         assert_eq!(restored.xmm[0], [0x5a; 16]);
         assert_eq!(restored.mxcsr, 0x1f80);
@@ -809,18 +1202,26 @@ mod tests {
 
         for (mut guest, expected_tag) in cases.into_iter().zip(expected_tags) {
             let mut baseline_guest = guest.clone();
-            let mut combined = Wow64Context::default();
-            store_floating_state(
-                &mut guest,
-                &mut combined,
-                WOW64_CONTEXT_FLOATING_POINT | WOW64_CONTEXT_EXTENDED_REGISTERS,
+            let mut combined = Wow64Context {
+                context_flags: WOW64_CONTEXT_FLOATING_POINT | WOW64_CONTEXT_EXTENDED_REGISTERS,
+                ..Wow64Context::default()
+            };
+            unsafe { store_floating_state(&mut guest, &mut combined) };
+
+            let mut fp_only = Wow64Context {
+                context_flags: WOW64_CONTEXT_FLOATING_POINT,
+                ..Wow64Context::default()
+            };
+            unsafe { store_floating_state(&mut baseline_guest, &mut fp_only) };
+
+            assert_eq!(
+                combined.float_save.tag_word & 0xffff,
+                u32::from(expected_tag)
             );
-
-            let mut fp_only = Wow64Context::default();
-            store_floating_state(&mut baseline_guest, &mut fp_only, WOW64_CONTEXT_FLOATING_POINT);
-
-            assert_eq!(combined.float_save.tag_word & 0xffff, u32::from(expected_tag));
-            assert_eq!(fp_only.float_save.tag_word & 0xffff, u32::from(expected_tag));
+            assert_eq!(
+                fp_only.float_save.tag_word & 0xffff,
+                u32::from(expected_tag)
+            );
 
             let combined_bytes = unsafe {
                 core::slice::from_raw_parts(

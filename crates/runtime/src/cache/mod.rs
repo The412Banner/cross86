@@ -477,8 +477,7 @@ impl CompactUnitEntry {
                 .checked_sub(block.code_start.get().get())?,
         )
         .ok()?;
-        let flags = u8::from(block.direct_link_valid) * Self::DIRECT_LINK_VALID
-            | u8::from(block.cache_entry_valid) * Self::CACHE_ENTRY_VALID;
+        let flags = (u8::from(block.direct_link_valid) * Self::DIRECT_LINK_VALID) | (u8::from(block.cache_entry_valid) * Self::CACHE_ENTRY_VALID);
         Some(Self {
             guest_start: block.guest_start,
             entry_offset,
@@ -605,11 +604,7 @@ impl StoredUnit {
                 mapped_code,
             })
         });
-        let flags = u8::from(primary.direct_link_valid) * Self::DIRECT_LINK_VALID
-            | u8::from(primary.cache_entry_valid) * Self::CACHE_ENTRY_VALID
-            | u8::from(primary.cut_at_budget) * Self::CUT_AT_BUDGET
-            | u8::from(pushes_callret) * Self::PUSHES_CALLRET
-            | u8::from(entry_validation) * Self::ENTRY_VALIDATION;
+        let flags = (u8::from(primary.direct_link_valid) * Self::DIRECT_LINK_VALID) | (u8::from(primary.cache_entry_valid) * Self::CACHE_ENTRY_VALID) | (u8::from(primary.cut_at_budget) * Self::CUT_AT_BUDGET) | (u8::from(pushes_callret) * Self::PUSHES_CALLRET) | (u8::from(entry_validation) * Self::ENTRY_VALIDATION);
         Self {
             code_start: primary.code_start,
             overflow,
@@ -788,11 +783,10 @@ impl Default for DomainTable {
 impl DomainTable {
     #[inline]
     fn lookup(&self, domain: CacheDomain) -> Option<u32> {
-        if self.first_ready.load(AtomicOrdering::Acquire) {
-            if unsafe { *self.first.get() } == domain {
+        if self.first_ready.load(AtomicOrdering::Acquire)
+            && unsafe { *self.first.get() } == domain {
                 return Some(0);
             }
-        }
         let all = self.all.read();
         all.iter()
             .position(|&candidate| candidate == domain)
@@ -865,9 +859,7 @@ impl CompactEntrypoint {
         .ok()?;
         let unit_guest_delta =
             i32::try_from(entry.unit_guest_start.wrapping_sub(block.guest_start) as i64).ok()?;
-        let flags = u8::from(block.direct_link_valid) * Self::DIRECT_LINK_VALID
-            | u8::from(block.cache_entry_valid) * Self::CACHE_ENTRY_VALID
-            | u8::from(block.cut_at_budget) * Self::CUT_AT_BUDGET;
+        let flags = (u8::from(block.direct_link_valid) * Self::DIRECT_LINK_VALID) | (u8::from(block.cache_entry_valid) * Self::CACHE_ENTRY_VALID) | (u8::from(block.cut_at_budget) * Self::CUT_AT_BUDGET);
         Some(Self {
             guest_start: block.guest_start,
             code_start: block.code_start,
@@ -1415,8 +1407,8 @@ impl BlockCache {
                 guest_rip: existing_primary.unit_guest_start,
                 domain_id,
             };
-            if let Some(existing_unit) = units.get(&existing_unit_key) {
-                if !existing_unit.is_unit_preferred_over(existing_unit_key.guest_rip, &unit) {
+            if let Some(existing_unit) = units.get(&existing_unit_key)
+                && !existing_unit.is_unit_preferred_over(existing_unit_key.guest_rip, &unit) {
                     return Some((
                         PublishUnitResult {
                             primary: existing_primary,
@@ -1426,7 +1418,6 @@ impl BlockCache {
                         Vec::new(),
                     ));
                 }
-            }
         }
 
         let new_unit_guest_start = unit.guest_start();
@@ -1721,14 +1712,35 @@ impl BlockCache {
         let _publish = self.publish_lock.lock();
         let next_generation = self.generation().wrapping_add(1);
         let ranges = select_ranges();
-        if ranges.is_empty() {
-            let retired = Vec::new();
-            let result = after_detached(&ranges, &retired);
-            drop(_invalidation);
-            return (retired, result, next_generation);
+        let retired = self.detach_guest_ranges_locked(&ranges);
+        for unit in &retired {
+            on_detached(&unit.unit);
         }
+        let result = after_detached(&ranges, &retired);
+        drop(_invalidation);
+        (retired, result, next_generation)
+    }
 
-        let retired_keys = self.unit_keys_intersecting_ranges(&ranges);
+    pub(crate) fn try_detach_guest_ranges<G, R>(
+        &self,
+        select: impl FnOnce() -> Option<(G, Vec<GuestRange>)>,
+        after_detached: impl FnOnce(G, &[GuestRange], &[CachedUnit]) -> R,
+    ) -> Option<R> {
+        let mut invalidation = self.invalidation_lock.try_invalidation()?;
+        let _publish = self.publish_lock.try_lock()?;
+        let (guard, ranges) = select()?;
+        invalidation.advance = true;
+        let retired = self.detach_guest_ranges_locked(&ranges);
+        let result = after_detached(guard, &ranges, &retired);
+        drop(invalidation);
+        Some(result)
+    }
+
+    fn detach_guest_ranges_locked(&self, ranges: &[GuestRange]) -> Vec<CachedUnit> {
+        if ranges.is_empty() {
+            return Vec::new();
+        }
+        let retired_keys = self.unit_keys_intersecting_ranges(ranges);
         let mut units = self.units.lock();
 
         let mut retired_units = Vec::new();
@@ -1745,14 +1757,8 @@ impl BlockCache {
             }
         }
         drop(units);
-        self.remove_interior_records_covered_by(&ranges);
-
-        for unit in &retired_units {
-            on_detached(&unit.unit);
-        }
-        let result = after_detached(&ranges, &retired_units);
-        drop(_invalidation);
-        (retired_units, result, next_generation)
+        self.remove_interior_records_covered_by(ranges);
+        retired_units
     }
 
     #[cfg(test)]

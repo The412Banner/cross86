@@ -315,14 +315,12 @@ impl MetadataCache {
         max_address: u64,
     ) -> Option<usize> {
         let len = addresses.len().min(out.len());
-        if offset == 0 && !self.has_poisoned_overlap(min_address, max_address) {
-            if let Some(module) = self.module(min_address) {
-                if max_address < module.mapping.end {
+        if offset == 0 && !self.has_poisoned_overlap(min_address, max_address)
+            && let Some(module) = self.module(min_address)
+                && max_address < module.mapping.end {
                     module.fill_orders(&addresses[..len], &mut out[..len]);
                     return None;
                 }
-            }
-        }
         for index in offset..len {
             let address = addresses[index];
             if self.is_poisoned(address) {
@@ -626,10 +624,10 @@ fn pe_volatile_metadata(mapping: AddressRange) -> PeMetadata {
     let ranges_size = u32_at(&header, 20) as usize;
     if header_size < VOLATILE_METADATA_HEADER_SIZE
         || version == 0
-        || access_size % 4 != 0
+        || !access_size.is_multiple_of(4)
         || access_size > MAX_METADATA_TABLE_BYTES
         || ranges_size == 0
-        || ranges_size % 8 != 0
+        || !ranges_size.is_multiple_of(8)
         || ranges_size > MAX_METADATA_TABLE_BYTES
     {
         return PeMetadata::Invalid;
@@ -640,13 +638,11 @@ fn pe_volatile_metadata(mapping: AddressRange) -> PeMetadata {
     let Some(ranges_address) = table_address(mapping, ranges_rva, ranges_size) else {
         return PeMetadata::Invalid;
     };
-    let mut access_bytes = Vec::new();
-    access_bytes.resize(access_size, 0);
+    let mut access_bytes = vec![0; access_size];
     if memory::read_process_memory(access_address, &mut access_bytes).is_err() {
         return PeMetadata::Invalid;
     }
-    let mut range_bytes = Vec::new();
-    range_bytes.resize(ranges_size, 0);
+    let mut range_bytes = vec![0; ranges_size];
     if memory::read_process_memory(ranges_address, &mut range_bytes).is_err() {
         return PeMetadata::Invalid;
     }
@@ -1021,8 +1017,7 @@ fn load_config_directory(mapping: AddressRange) -> Option<(u64, usize)> {
     if !contains_bytes(mapping, optional_address, optional_size) {
         return None;
     }
-    let mut optional = Vec::new();
-    optional.resize(optional_size, 0);
+    let mut optional = vec![0; optional_size];
     memory::read_process_memory(optional_address, &mut optional).ok()?;
     if u16::from_le_bytes(optional[..2].try_into().ok()?) != PE32_PLUS_OPTIONAL_HEADER_MAGIC {
         return None;

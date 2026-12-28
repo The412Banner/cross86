@@ -36,6 +36,10 @@ impl ExceptionStack {
         Self { frames: Vec::new() }
     }
 
+    pub(crate) fn has_frames(&self) -> bool {
+        !self.frames.is_empty()
+    }
+
     pub(crate) fn save(&mut self, guest: &GuestContext, rip: u64, rsp: u64) {
         self.frames.push(ExceptionResume {
             auxiliary_flags: guest.arithmetic_flags & AUXILIARY_FLAGS,
@@ -126,6 +130,20 @@ impl ExceptionStack {
     }
 
     pub(crate) fn import_resume(&mut self, guest: &mut GuestContext) {
+        // Discard exception frames that belong to stack frames already unwound
+        // (e.g. RtlUnwind / NtContinue to an outer frame on the same thread stack),
+        // preventing both frame leaks and dereferencing stale stack-allocated contexts.
+        const MAX_SAME_STACK_UNWIND: u64 = 16 * 1024 * 1024;
+        while let Some(resume) = self.frames.last() {
+            if guest.gpr[4] > resume.rsp
+                && guest.gpr[4].wrapping_sub(resume.rsp) < MAX_SAME_STACK_UNWIND
+            {
+                self.frames.pop();
+            } else {
+                break;
+            }
+        }
+
         let Some(resume) = self.frames.last() else {
             return;
         };
@@ -149,15 +167,10 @@ impl ExceptionStack {
         let Some(resume) = self.frames.last() else {
             return false;
         };
-        let Some(continuation) = resume.continuation else {
+        let (Some(continuation), Some(context)) = (resume.continuation, resume.context) else {
             return false;
         };
-        let context = unsafe {
-            resume
-                .context
-                .expect("redirected continuation retains its context")
-                .as_ref()
-        };
+        let context = unsafe { context.as_ref() };
         let baseline = resume.baseline.clone();
         let auxiliary_flags = resume.auxiliary_flags;
 
@@ -261,5 +274,53 @@ mod tests {
         assert_ne!(guest.rflags_system & TF, 0);
         assert_eq!(guest.arithmetic_flags & AUXILIARY_FLAGS, AF);
         assert!(!stack.import_redirected_continue(&mut guest));
+    }
+
+    #[test]
+    fn import_resume_discards_unwound_frames_without_dereferencing_stale_context() {
+        let mut guest = GuestContext::default();
+        guest.arithmetic_flags = PF;
+        let mut stack = ExceptionStack::new();
+        stack.save(&guest, 0x1234, 0x8000);
+
+        {
+            let mut stale = context();
+            unsafe {
+                stale.write_u64(CONTEXT_RIP, 0x1234);
+                stale.write_u64(CONTEXT_GPRS[4], 0x8000);
+            }
+            stack.patch_context(&mut stale);
+        }
+
+        guest.gpr[4] = 0x8200;
+        guest.rip = 0x9999;
+        guest.arithmetic_flags = AF;
+        stack.import_resume(&mut guest);
+
+        assert!(stack.frames.is_empty());
+        assert_eq!(guest.arithmetic_flags & AUXILIARY_FLAGS, AF);
+    }
+
+    #[test]
+    fn import_resume_keeps_outer_frame_during_nested_callback() {
+        let mut guest = GuestContext::default();
+        guest.arithmetic_flags = PF;
+        let mut stack = ExceptionStack::new();
+        stack.save(&guest, 0x1234, 0x8000);
+
+        let mut outer_context = context();
+        unsafe {
+            outer_context.write_u64(CONTEXT_RIP, 0x1234);
+            outer_context.write_u64(CONTEXT_GPRS[4], 0x8000);
+        }
+        stack.patch_context(&mut outer_context);
+
+        guest.gpr[4] = 0x7e00;
+        guest.rip = 0x5678;
+        guest.arithmetic_flags = AF;
+        stack.import_resume(&mut guest);
+
+        assert!(!stack.frames.is_empty());
+        assert_eq!(guest.arithmetic_flags & AUXILIARY_FLAGS, AF);
     }
 }

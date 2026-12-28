@@ -345,7 +345,9 @@ impl LowerCtx<'_, '_, '_> {
             (I32Base::Rev64Ext8, [3, 2, 1, 0], 2),
         ];
 
-        fn plan_in_place_fixups(mut current: [u8; 4], target: [u8; 4]) -> Option<([Option<(u8, u8)>; 4], u8)> {
+        type InPlaceFixupPlan = ([Option<(u8, u8)>; 4], u8);
+
+        fn plan_in_place_fixups(mut current: [u8; 4], target: [u8; 4]) -> Option<InPlaceFixupPlan> {
             let mut ops = [None; 4];
             let mut count = 0_u8;
             let mut pending = 0_u8;
@@ -361,9 +363,7 @@ impl LowerCtx<'_, '_, '_> {
                         continue;
                     }
                     let needed = target[lane];
-                    let Some(src_lane) = (0..4).find(|&s| current[s] == needed) else {
-                        return None;
-                    };
+                    let src_lane = (0..4).find(|&s| current[s] == needed)?;
                     let safe = (0..4).all(|other| {
                         other == lane
                             || pending & (1 << other) == 0
@@ -390,7 +390,7 @@ impl LowerCtx<'_, '_, '_> {
         let mut best_cost = u8::MAX;
         let mut best_base = I32Base::Id;
         let mut best_lanes = [0, 1, 2, 3];
-        let mut best_self_ops: Option<([Option<(u8, u8)>; 4], u8)> = None;
+        let mut best_self_ops: Option<InPlaceFixupPlan> = None;
 
         for (base, lanes, base_insts) in BASES {
             let diffs = (0..4).filter(|&i| lanes[i] != target[i]).count() as u8;
@@ -1097,7 +1097,7 @@ fn widest_blend_lane(element: ElementSize, lane: u8, lanes: u16) -> (ElementSize
     let mut group = 8 >> element.log2_bytes();
     while group > 1 {
         let consumed = ((1_u16 << group) - 1) << lane;
-        if lane % group == 0 && lanes & consumed == consumed {
+        if lane.is_multiple_of(group) && lanes & consumed == consumed {
             let width = element.log2_bytes() + group.trailing_zeros() as u8;
             let element = ElementSize::decode(width.into())
                 .unwrap_or_else(|| unreachable!("blend groups never exceed 64 bits"));

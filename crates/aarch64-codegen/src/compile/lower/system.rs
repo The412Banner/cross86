@@ -151,8 +151,9 @@ impl LowerCtx<'_, '_, '_> {
         }
         let (dst, spill) = self.output(result)?;
         jit!(self.writer(); mrs X(dst.index()), S3_3_C14_C0_2)?;
-        let scale = self.emitter.config.counter_scale;
-        self.scale_counter(dst, scale)?;
+        if order != TimestampOrder::RawCounter {
+            self.scale_counter(dst, self.emitter.config.counter_scale)?;
+        }
         self.finish(dst, spill)
     }
 
@@ -253,11 +254,9 @@ impl LowerCtx<'_, '_, '_> {
             RandomKind::decode(self.aux()).ok_or(CompileError::InvalidInstruction(self.inst))?;
         let (value, value_spill) = self.output_or_scratch(value)?;
         let (success, success_spill) = self.output_or_scratch(success)?;
-        if self
-            .emitter
-            .config
-            .features
-            .contains(super::super::Aarch64Features::RNG)
+        let features = self.emitter.config.features;
+        if features.contains(Aarch64Features::RNG)
+            && (kind == RandomKind::Random || !features.contains(Aarch64Features::AVOID_RNDRRS))
         {
             match kind {
                 RandomKind::Random => {

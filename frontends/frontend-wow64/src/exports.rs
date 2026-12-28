@@ -1,11 +1,15 @@
 use alloc::vec::Vec;
 use core::ffi::c_void;
+use core::mem::MaybeUninit;
+use core::ptr;
 
 use spin::Mutex;
+use windows_aarch64::memory::allocation_affects_committed_pages;
 
 use crate::abi::{
-    ExceptionPointers, Handle, NativeContext, NtStatus, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
-    SystemCpuInformation, Wow64Context,
+    ExceptionPointers, Handle, NtStatus, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
+    STATUS_UNSUCCESSFUL, SimulationFrame, SystemCpuInformation, WOW64_CONTEXT_XSTATE_BIT,
+    WOW64_XSTATE_SIZE, Wow64Context, Wow64ExtendedContext, XState, YmmHigh,
 };
 use crate::{exception, ntdll, process, thread};
 
@@ -73,7 +77,11 @@ pub extern "C" fn BTCpuProcessInit() {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn BTCpuProcessTerm(_process: Handle, after: i32, _status: u32) {
+pub extern "C" fn BTCpuProcessTerm(handle: Handle, after: i32, _status: u32) {
+    if !windows_aarch64::threads::is_local_termination(handle) {
+        return;
+    }
+    let _defer = thread::defer_suspend();
     let Some(process) = process::get() else {
         return;
     };
@@ -98,6 +106,7 @@ pub extern "C" fn BTCpuThreadInit() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn BTCpuThreadTerm(_thread: Handle, _exit_code: i32) {
+    let _defer = thread::defer_suspend();
     if let Some(process) = process::get() {
         process.reap_threads();
     }
@@ -114,12 +123,11 @@ pub extern "C" fn __wine_get_unix_opcode() -> *mut c_void {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cross86_wow64_simulate(entry_context: *mut NativeContext) {
-    let _entry_context = thread::enter_context(entry_context);
+pub unsafe extern "C" fn cross86_wow64_simulate(entry: &mut SimulationFrame) {
     let Some(state) = thread::current() else {
         return;
     };
-    state.simulate(entry_context);
+    state.simulate(entry);
 }
 
 #[unsafe(no_mangle)]
@@ -129,16 +137,84 @@ pub unsafe extern "C" fn BTCpuGetContext(
     _unknown: *mut c_void,
     context: *mut Wow64Context,
 ) -> NtStatus {
-    let Some(context) = (unsafe { context.as_mut() }) else {
+    if context.is_null() {
         return STATUS_UNSUCCESSFUL;
+    }
+    if ntdll::is_current_thread(target)
+        && let Some(state) = thread::current()
+    {
+        unsafe { state.store(context) };
+        return STATUS_SUCCESS;
+    }
+    unsafe { get_context(context, |output| ntdll::get_thread_context(target, output)) }
+}
+
+unsafe fn get_context(
+    context: *mut Wow64Context,
+    get: impl FnOnce(*mut Wow64Context) -> NtStatus,
+) -> NtStatus {
+    let flags = unsafe { (*context).context_flags };
+    if flags & WOW64_CONTEXT_XSTATE_BIT == 0 {
+        return get(context);
+    }
+    let Some((header, length)) = (unsafe { Wow64Context::xstate(context) }) else {
+        return STATUS_INVALID_PARAMETER;
     };
-    if ntdll::is_current_thread(target) {
-        if let Some(state) = thread::current() {
-            state.store(context);
-            return STATUS_SUCCESS;
+    if length >= size_of::<XState>() {
+        return get(context);
+    }
+    let mut buffer = MaybeUninit::new(Wow64ExtendedContext::new(Wow64Context {
+        context_flags: flags,
+        ..Wow64Context::default()
+    }));
+    let native = buffer.as_mut_ptr();
+    let xstate = unsafe { ptr::addr_of_mut!((*native).xstate).cast::<u8>() };
+    unsafe {
+        ptr::copy_nonoverlapping(context, native.cast(), 1);
+        ptr::copy_nonoverlapping(header.cast(), xstate, WOW64_XSTATE_SIZE);
+    }
+    let status = get(native.cast());
+    if status >= 0 {
+        unsafe {
+            ptr::copy_nonoverlapping(native.cast(), context, 1);
+            ptr::copy_nonoverlapping(xstate, header.cast_mut().cast(), WOW64_XSTATE_SIZE);
         }
     }
-    ntdll::get_thread_context(target, context)
+    status
+}
+
+unsafe fn set_context(
+    context: *const Wow64Context,
+    set: impl FnOnce(*const Wow64Context) -> NtStatus,
+    apply: impl FnOnce(&Wow64Context, Option<YmmHigh>),
+) -> NtStatus {
+    let input = unsafe { context.read() };
+    let (status, ymm) = if input.context_flags & WOW64_CONTEXT_XSTATE_BIT != 0 {
+        let Some((header, length)) = (unsafe { Wow64Context::xstate(context) }) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        let ymm = unsafe { thread::read_ymm(header) };
+        let status = if length <= size_of::<XState>() {
+            let mut buffer = Wow64ExtendedContext::new(input);
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    header.cast::<u8>(),
+                    ptr::addr_of_mut!(buffer.xstate).cast::<u8>(),
+                    length,
+                );
+            }
+            set(buffer.as_ptr())
+        } else {
+            set(context)
+        };
+        (status, Some(ymm))
+    } else {
+        (set(&input), None)
+    };
+    if status >= 0 {
+        apply(&input, ymm);
+    }
+    status
 }
 
 #[unsafe(no_mangle)]
@@ -148,25 +224,23 @@ pub unsafe extern "C" fn BTCpuSetContext(
     _unknown: *mut c_void,
     context: *const Wow64Context,
 ) -> NtStatus {
-    let Some(context) = (unsafe { context.as_ref() }) else {
+    if context.is_null() {
         return STATUS_UNSUCCESSFUL;
-    };
-    // The input may alias the target CPU area. Preserve it before the native
-    // setter merges partial state into that area. ThreadState::load applies
-    // ContextFlags as a partial update, so the JIT state remains authoritative
-    // for fields omitted by the caller.
-    let input = *context;
-    let status = ntdll::set_thread_context(target, &input);
-    if status < 0 {
-        return status;
     }
-    if ntdll::is_current_thread(target)
-        && let Some(state) = thread::current()
-    {
-        state.restore_callret();
-        state.load(&input);
+    unsafe {
+        set_context(
+            context,
+            |input| ntdll::set_thread_context(target, input),
+            |input, ymm| {
+                if ntdll::is_current_thread(target)
+                    && let Some(state) = thread::current()
+                {
+                    state.restore_callret();
+                    state.load(input, ymm);
+                }
+            },
+        )
     }
-    status
 }
 
 #[unsafe(no_mangle)]
@@ -179,13 +253,17 @@ pub unsafe extern "C" fn BTCpuResetToConsistentState(pointers: *mut ExceptionPoi
     let Some(pointers) = (unsafe { pointers.as_ref() }) else {
         return STATUS_SUCCESS;
     };
-    let Some(exception_record) = (unsafe { pointers.exception_record.as_mut() }) else {
+    let Some(exception_record) = (unsafe { pointers.exception_record.as_ref() }) else {
         return STATUS_SUCCESS;
     };
     let Some(native_context) = (unsafe { pointers.context_record.as_mut() }) else {
         return STATUS_SUCCESS;
     };
-    if exception::reset(exception_record, native_context) {
+    let handled = {
+        let _defer = thread::defer_suspend();
+        exception::reset(exception_record, native_context)
+    };
+    if handled {
         unsafe {
             ntdll::continue_execution(native_context);
         }
@@ -205,6 +283,7 @@ pub extern "C" fn BTCpuFlushInstructionCacheHeavy(address: *const c_void, size: 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn BTCpuNotifyMemoryDirty(address: *mut c_void, size: usize) {
+    let _defer = thread::defer_suspend();
     invalidate(address, size);
 }
 
@@ -212,12 +291,13 @@ pub extern "C" fn BTCpuNotifyMemoryDirty(address: *mut c_void, size: usize) {
 pub extern "C" fn BTCpuNotifyMemoryAlloc(
     address: *mut c_void,
     size: usize,
-    _allocation_type: u32,
+    allocation_type: u32,
     _protection: u32,
     after: i32,
     status: u32,
 ) {
-    if after != 0 && status == 0 {
+    if after != 0 && status == 0 && allocation_affects_committed_pages(allocation_type) {
+        let _defer = thread::defer_suspend();
         let start = address as u64;
         let end = start.saturating_add(size as u64);
         if start < end {
@@ -239,9 +319,9 @@ pub extern "C" fn BTCpuNotifyMemoryProtect(
     let Some(process) = process::get() else {
         return;
     };
-    let cross_process = process
-        .thread_control(ntdll::current_thread_id())
-        .is_some_and(|control| control.is_cross_process_work());
+    let _defer = thread::defer_suspend();
+    let cross_process =
+        thread::current_control().is_some_and(|control| control.is_cross_process_work());
     if after == 0 {
         if !cross_process {
             let pending = requested
@@ -292,6 +372,7 @@ pub extern "C" fn BTCpuNotifyMemoryFree(
     after: i32,
     status: u32,
 ) {
+    let _defer = thread::defer_suspend();
     if after == 0 {
         let whole_allocation = size == 0 && free_type & (MEM_DECOMMIT | MEM_RELEASE) != 0;
         let range = if whole_allocation {
@@ -323,6 +404,7 @@ pub extern "C" fn BTCpuNotifyMapViewOfSection(
     _allocation_type: u32,
     _protection: u32,
 ) -> NtStatus {
+    let _defer = thread::defer_suspend();
     let start = address as u64;
     let end = start.saturating_add(size as u64);
     if start < end {
@@ -335,6 +417,7 @@ pub extern "C" fn BTCpuNotifyMapViewOfSection(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn BTCpuNotifyUnmapViewOfSection(address: *mut c_void, after: i32, status: u32) {
+    let _defer = thread::defer_suspend();
     if after == 0 {
         let range = crate::memory::allocation_range(address as u64);
         begin_memory_event(MemoryEvent::Unmap, range);
@@ -394,11 +477,13 @@ fn retire_mapping(start: u64, end: u64) {
     crate::memory::invalidate_code_range_cache(Some((start, end)));
     crate::memory::remove_read_only(start, end);
     if let Some(process) = process::get() {
+        process.engine.memory_protection_changed(start, end);
         process.engine.invalidate_guest_range(start, end);
     }
 }
 
 fn flush_instruction_cache(address: *const c_void, size: usize) {
+    let _defer = thread::defer_suspend();
     if !address.is_null() {
         invalidate(address, size);
         return;
@@ -407,5 +492,191 @@ fn flush_instruction_cache(address: *const c_void, size: usize) {
     crate::memory::clear_module_metadata();
     if let Some(process) = process::get() {
         process.engine.invalidate_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::{
+        ContextEx, WOW64_CONTEXT_INTEGER, WOW64_CONTEXT_XSTATE, XSTATE_MASK_AVX, XStateHeader,
+    };
+
+    #[test]
+    fn set_context_snapshots_aliased_input_and_forwards_the_full_xstate() {
+        for mask in [0, XSTATE_MASK_AVX] {
+            let mut area = Wow64ExtendedContext::new(Wow64Context {
+                context_flags: WOW64_CONTEXT_INTEGER | WOW64_CONTEXT_XSTATE,
+                eax: 0x1234,
+                ..Wow64Context::default()
+            });
+            area.xstate.header.mask = mask;
+            area.xstate.ymm.fill([0x77; 16]);
+            let original = area.as_mut_ptr();
+            let mut applied = false;
+            let status = unsafe {
+                set_context(
+                    original,
+                    |native| {
+                        assert_ne!(native, original.cast_const());
+                        (*original).eax = 0;
+                        (*original.cast::<Wow64ExtendedContext>())
+                            .xstate
+                            .ymm
+                            .fill([0; 16]);
+                        let Some((header, length)) = Wow64Context::xstate(native) else {
+                            panic!("missing native xstate")
+                        };
+                        assert_eq!(header.addr() % 64, 0);
+                        assert_eq!(length, size_of::<XState>());
+                        assert_eq!((*header).mask, mask);
+                        assert_eq!((*header.cast::<XState>()).ymm[15], [0x77; 16]);
+                        assert_eq!((*native).eax, 0x1234);
+                        STATUS_SUCCESS
+                    },
+                    |input, ymm| {
+                        applied = true;
+                        assert_eq!(input.eax, 0x1234);
+                        let byte = if mask == 0 { 0 } else { 0x77 };
+                        assert_eq!(ymm, Some([[byte; 16]; 8]));
+                    },
+                )
+            };
+            assert_eq!(status, STATUS_SUCCESS);
+            assert!(applied);
+        }
+    }
+
+    #[test]
+    fn eight_slot_context_bounds_native_get_and_set() {
+        #[repr(C)]
+        struct ShortContext {
+            context: Wow64Context,
+            ex: ContextEx,
+            header: XStateHeader,
+            ymm: YmmHigh,
+            guard: [u8; 16],
+        }
+        let mut area = ShortContext {
+            context: Wow64Context {
+                context_flags: WOW64_CONTEXT_XSTATE,
+                ..Wow64Context::default()
+            },
+            ex: ContextEx::default(),
+            header: XStateHeader {
+                mask: XSTATE_MASK_AVX,
+                ..XStateHeader::default()
+            },
+            ymm: [[0x11; 16]; 8],
+            guard: [0xcc; 16],
+        };
+        area.ex.all.offset = -(size_of::<Wow64Context>() as i32);
+        area.ex.all.length = core::mem::offset_of!(ShortContext, guard) as u32;
+        area.ex.xstate.offset =
+            core::mem::offset_of!(ShortContext, header) as i32 - size_of::<Wow64Context>() as i32;
+        area.ex.xstate.length = 0xc0;
+        let context = ptr::from_mut(&mut area).cast::<Wow64Context>();
+        let status = unsafe {
+            set_context(
+                context,
+                |native| {
+                    let state = &(*native.cast::<Wow64ExtendedContext>()).xstate;
+                    assert_eq!(state.ymm[..8], [[0x11; 16]; 8]);
+                    assert_eq!(state.ymm[8..], [[0; 16]; 8]);
+                    STATUS_SUCCESS
+                },
+                |_, ymm| assert_eq!(ymm, Some([[0x11; 16]; 8])),
+            )
+        };
+        assert_eq!(status, STATUS_SUCCESS);
+        let status = unsafe {
+            get_context(context, |native| {
+                let state = &mut (*native.cast::<Wow64ExtendedContext>()).xstate;
+                assert_eq!(state.header.mask, XSTATE_MASK_AVX);
+                state.ymm.fill([0x22; 16]);
+                STATUS_SUCCESS
+            })
+        };
+        assert_eq!(status, STATUS_SUCCESS);
+        assert_eq!(area.ymm, [[0x22; 16]; 8]);
+        assert_eq!(area.guard, [0xcc; 16]);
+    }
+
+    #[test]
+    fn larger_native_xstate_keeps_features_beyond_avx() {
+        #[repr(C)]
+        struct Extended {
+            base: Wow64ExtendedContext,
+            feature: [u8; 64],
+        }
+        let mut area = Extended {
+            base: Wow64ExtendedContext::new(Wow64Context {
+                context_flags: WOW64_CONTEXT_XSTATE,
+                ..Wow64Context::default()
+            }),
+            feature: [0xab; 64],
+        };
+        area.base.ex.all.length += 64;
+        area.base.ex.xstate.length += 64;
+        area.base.xstate.header.mask = XSTATE_MASK_AVX | 0x20;
+        area.base.xstate.ymm[7] = [0x33; 16];
+        let context = ptr::from_mut(&mut area).cast::<Wow64Context>();
+        let status = unsafe {
+            set_context(
+                context,
+                |native| {
+                    assert_eq!(native, context.cast_const());
+                    assert_eq!((*native.cast::<Extended>()).feature, [0xab; 64]);
+                    (*context.cast::<Extended>()).base.xstate.ymm[7] = [0; 16];
+                    STATUS_SUCCESS
+                },
+                |_, ymm| assert_eq!(ymm.map(|values| values[7]), Some([0x33; 16])),
+            )
+        };
+        assert_eq!(status, STATUS_SUCCESS);
+        let status = unsafe {
+            get_context(context, |native| {
+                assert_eq!(native, context);
+                STATUS_SUCCESS
+            })
+        };
+        assert_eq!(status, STATUS_SUCCESS);
+    }
+
+    #[test]
+    fn native_failure_and_invalid_extensions_do_not_apply_partial_input() {
+        let plain = Wow64Context {
+            context_flags: WOW64_CONTEXT_INTEGER,
+            ..Wow64Context::default()
+        };
+        let status = unsafe {
+            set_context(
+                &plain,
+                |_| STATUS_UNSUCCESSFUL,
+                |_, _| panic!("applied failed set"),
+            )
+        };
+        assert_eq!(status, STATUS_UNSUCCESSFUL);
+        let mut area = Wow64ExtendedContext::new(Wow64Context {
+            context_flags: WOW64_CONTEXT_XSTATE,
+            ..Wow64Context::default()
+        });
+        area.ex.xstate.length = 0xbf;
+        let mut missing_arch = Wow64Context {
+            context_flags: WOW64_CONTEXT_XSTATE_BIT,
+            ..Wow64Context::default()
+        };
+        for context in [area.as_mut_ptr(), ptr::from_mut(&mut missing_arch)] {
+            let status = unsafe {
+                set_context(
+                    context,
+                    |_| panic!("invalid native set"),
+                    |_, _| panic!("invalid load"),
+                )
+            };
+            assert_eq!(status, STATUS_INVALID_PARAMETER);
+            let status = unsafe { get_context(context, |_| panic!("invalid native get")) };
+            assert_eq!(status, STATUS_INVALID_PARAMETER);
+        }
     }
 }

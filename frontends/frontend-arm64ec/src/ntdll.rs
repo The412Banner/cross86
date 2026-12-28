@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use code_cache::SharedWriter;
 use runtime::code::CodeHeapPlatform;
-use runtime::memory::{SmcPageProtection, SmcPlatform};
+use runtime::memory::SmcPlatform;
 
 use crate::abi::{Arm64EcContext, CONTEXT_AMD64_CONTROL, CONTEXT_FLAGS, current_peb};
 use crate::memory_events;
@@ -370,9 +370,7 @@ pub(crate) fn open_named_pipe(path: &[u16]) -> Option<NamedPipe> {
 pub(crate) fn spawn_process(path: &[u16]) -> Option<OwnedHandle> {
     const PROCESS_PARAMS_CURRENT_FORM: u32 = 1;
 
-    let Some(path) = nt_path(path) else {
-        return None;
-    };
+    let path = nt_path(path)?;
     let image = make_unicode_string(&path)?;
     let mut parameters = ptr::null_mut();
     let status = unsafe {
@@ -996,7 +994,7 @@ pub(crate) fn module_path_for_address(address: *const c_void) -> Option<Vec<u16>
 }
 
 fn unicode_string(value: &UnicodeString) -> Option<Vec<u16>> {
-    if value.buffer.is_null() || value.length % size_of::<u16>() as u16 != 0 {
+    if value.buffer.is_null() || !value.length.is_multiple_of(size_of::<u16>() as u16) {
         return None;
     }
     let length = usize::from(value.length) / size_of::<u16>();
@@ -1161,8 +1159,8 @@ impl MappedSection {
         unsafe { core::slice::from_raw_parts(self.address.cast(), self.len) }
     }
 
-    pub(crate) unsafe fn bytes_mut_unchecked(&self) -> &mut [u8] {
-        unsafe { core::slice::from_raw_parts_mut(self.address.cast(), self.len) }
+    pub(crate) fn bytes_mut_ptr(&self) -> *mut [u8] {
+        ptr::slice_from_raw_parts_mut(self.address.cast(), self.len)
     }
 
     pub(crate) fn address(&self) -> usize {
@@ -1315,6 +1313,9 @@ pub fn initialize(module: *mut c_void) -> bool {
     WineSyscallDispatcher.store(dispatcher, Ordering::Release);
     if !dispatcher.is_null() {
         load_wine_unix_lib(module, exports);
+        if !has_wine_unix_lib() {
+            let _ = windows_aarch64::ctr_el0();
+        }
     }
     true
 }
@@ -1390,7 +1391,7 @@ pub fn duplicate_handle(handle: *mut c_void, access: u32) -> Result<OwnedHandle,
     };
     if status < 0 {
         Err(status)
-    } else if duplicate == usize::MAX as *mut c_void {
+    } else if duplicate.is_null() || duplicate == usize::MAX as *mut c_void {
         Err(STATUS_UNSUCCESSFUL)
     } else {
         Ok(OwnedHandle(duplicate))
@@ -1421,6 +1422,26 @@ pub fn thread_info(handle: *mut c_void) -> Result<ThreadInfo, i32> {
 
 pub fn current_thread_info() -> Result<ThreadInfo, i32> {
     thread_info(CURRENT_THREAD)
+}
+
+pub(crate) fn retain_current_thread() -> Result<OwnedHandle, i32> {
+    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+    const THREAD_GET_CONTEXT: u32 = 0x0008;
+    duplicate_handle(
+        CURRENT_THREAD,
+        SYNCHRONIZE | THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT,
+    )
+}
+
+pub(crate) fn suspend_for_termination(thread: &OwnedHandle) -> bool {
+    let handle = thread.raw();
+    if suspend_thread(handle) != 0 {
+        return false;
+    }
+    windows_aarch64::threads::confirm_suspended(
+        || wait_for_suspended_context(handle),
+        || unsafe { NtWaitForSingleObject(handle, 0, &-10_000) == 0 },
+    )
 }
 
 pub fn suspend_thread(handle: *mut c_void) -> i32 {
@@ -1636,7 +1657,7 @@ pub fn protect(address: *mut c_void, size: usize, protection: u32) -> Result<u32
             .filter(|&end| end > start)
             .map(|end| (start, end));
         crate::syscall_fastpath::invalidate();
-        crate::memory::invalidate_permission_cache(range);
+        crate::memory::protection_changed(range);
         Ok(old)
     }
 }
@@ -1784,7 +1805,7 @@ fn require_writable_memory(address: u64, length: usize) -> Result<(), i32> {
     let mut cursor = address;
     while cursor < end {
         let cursor_usize = usize::try_from(cursor).map_err(|_| STATUS_ACCESS_VIOLATION)?;
-        let info = query(cursor_usize)?;
+        let info = crate::syscall_fastpath::query_uncached(cursor_usize)?;
         if info.state != MEM_COMMIT || !protection_allows_write(info.protection) {
             return Err(STATUS_ACCESS_VIOLATION);
         }
@@ -1897,7 +1918,7 @@ pub(crate) fn flush_instruction_cache(address: usize, size: usize) {
         let args = ptr::addr_of_mut!(args).cast();
         if !wine_unix_call(UNIX_CALL_SYNC_INSTRUCTION_CACHE, args) {
             unsafe {
-                cross86_sync_instruction_visibility(address, size);
+                cross86_sync_instruction_visibility(address, size, windows_aarch64::ctr_el0());
             }
         }
     } else {
@@ -1911,20 +1932,27 @@ pub(crate) fn flush_instruction_cache(address: usize, size: usize) {
     }
 }
 
+fn committed_protection(address: usize) -> Option<u32> {
+    let info = crate::syscall_fastpath::query_uncached(address).ok()?;
+    (info.state == MEM_COMMIT).then_some(info.protection)
+}
+
 #[must_use]
 pub fn smc_platform() -> SmcPlatform {
     SmcPlatform {
         page_size: || 4096,
         protect_page: |address, size, _| {
-            let info = crate::syscall_fastpath::query_uncached(address).ok()?;
-            let guarded = windows_aarch64::memory::write_guard(info.protection)?;
-            let original = protect(address as *mut c_void, size, guarded).ok()?;
-            Some(SmcPageProtection { original, guarded })
+            windows_aarch64::memory::protect_smc_page(
+                || committed_protection(address),
+                |value| protect(address as *mut c_void, size, value).ok(),
+            )
         },
         restore_page: |address, size, protection| {
-            crate::syscall_fastpath::query_uncached(address)
-                .is_ok_and(|info| info.state == MEM_COMMIT && info.protection == protection.guarded)
-                && protect(address as *mut c_void, size, protection.original).is_ok()
+            windows_aarch64::memory::restore_smc_page(
+                protection,
+                || committed_protection(address),
+                |value| protect(address as *mut c_void, size, value).ok(),
+            )
         },
     }
 }
@@ -2343,7 +2371,7 @@ unsafe extern "C" {
         new_protection: u32,
         old_protection: *mut u32,
     ) -> i32;
-    fn cross86_sync_instruction_visibility(address: usize, size: usize);
+    fn cross86_sync_instruction_visibility(address: usize, size: usize, ctr_el0: u64);
     fn cross86_wine_unix_call(handle: u64, code: u32, args: *mut c_void) -> i32;
     static __ImageBase: u8;
     fn NtAllocateVirtualMemoryExWine(

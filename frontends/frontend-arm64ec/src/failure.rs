@@ -437,7 +437,7 @@ fn write_engine_error(w: &mut JsonWriter, error: &EngineError<BackendError>) {
                 w.field_str("message", &format!("{error}"));
                 w.field_hex("guest_start", *guest_start);
                 w.field_hex("guest_end", *guest_end);
-                w.field_hex("host_entry", *entry as u64);
+                w.field_hex("host_entry", *entry);
                 w.field_hex("context_rip", *context_rip);
                 w.field_hex("host_exit_raw", *host_exit_raw);
                 w.field_str("host_code", &bytes(&code[..usize::from(*code_len)]));

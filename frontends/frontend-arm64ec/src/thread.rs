@@ -29,10 +29,6 @@ use crate::memory_events::ThreadEvents;
 use crate::ntdll;
 use crate::process::{self, Backend};
 
-/// Yields a write fault waits for a concurrent SMC transition before the
-/// guest sees it.
-const STALE_WRITE_FAULT_RETRIES: u32 = 64;
-
 #[derive(Debug)]
 pub struct Arm64EcThread {
     entry_targets: EntryTargetCache,
@@ -169,6 +165,7 @@ impl EntryTargetCache {
 }
 
 pub struct ThreadState {
+    pub(crate) last_smc_restore: u64,
     runner: Option<JitThread>,
     pub context: GuestContext,
     pub(crate) wine_syscall_resume: Option<(u64, u64)>,
@@ -186,6 +183,7 @@ impl ThreadState {
         context.runtime.cpuid_table_ptr = &process.cpuid as *const CpuidTable as u64;
         context.backend.xcr0 = process.cpuid.xgetbv_xcr0();
         Self {
+            last_smc_restore: 0,
             // Defer callret-stack VM allocation, ReturnTargetCache heap
             // allocation, and Engine lock registration until first translated
             // entry. ThreadInit runs under Wine's loader_section before
@@ -258,7 +256,8 @@ impl ThreadState {
                 context.read_u64(CONTEXT_GPRS[4]) == rsp
                     && (context.read_u64(CONTEXT_RIP) == rip
                         || context.read_u64(CONTEXT_GPRS[10]) == rip)
-            });
+            })
+            || (ntdll::uses_wine_synchronous_notifications() && self.exceptions.has_frames());
         let resumed_guest_rip = Self::ensure_runner(&mut self.runner)
             .resolve_frontend_entry(unsafe { context.read_u64(CONTEXT_RIP) });
         self.finish_native_transfer(Some(resumed_guest_rip));
@@ -367,11 +366,13 @@ impl ThreadState {
         }
         if !self.import_redirected_continue() {
             let full_eflags = eflags_sideband::take_continue_eflags(cpu_area);
+            let preserve_x87 =
+                ntdll::uses_wine_synchronous_notifications() && self.exceptions.has_frames();
             context_bridge::import_context_with_eflags(
                 &mut self.context,
                 context,
                 full_eflags,
-                false,
+                preserve_x87,
             );
             if full_eflags.is_none() {
                 self.import_exception_resume();
@@ -403,24 +404,6 @@ impl ThreadState {
     fn import_redirected_continue(&mut self) -> bool {
         self.exceptions
             .import_redirected_continue(&mut self.context)
-    }
-
-    /// Another thread can hold a guest-writable page read-only for a moment
-    /// while it changes the page's SMC state. Wait for that to settle before
-    /// treating the fault as the guest's.
-    fn settle_write_fault(&self, fault_addr: u64) -> bool {
-        for _ in 0..STALE_WRITE_FAULT_RETRIES {
-            ntdll::delay(0);
-            if self
-                .runner
-                .as_ref()
-                .is_some_and(|runner| runner.handle_smc_fault(fault_addr))
-                || ntdll::is_writable_memory(fault_addr)
-            {
-                return true;
-            }
-        }
-        false
     }
 
     fn break_to_native(&self, target: u64) -> ControlFlow<DispatchTarget> {
@@ -614,14 +597,8 @@ impl ThreadState {
             Some(ExitTag::WriteFault) => {
                 let handled = {
                     let _callbacks = unsafe { CallbackGuard::enter() };
-                    // Retiring a page's last block restores write access and
-                    // can win the race with this fault, which is then stale.
-                    Self::ensure_runner(&mut self.runner).handle_smc_fault(result.exit_record.arg0)
-                        || ntdll::is_writable_memory(result.exit_record.arg0)
-                        || (Self::ensure_runner(&mut self.runner)
-                            .shared()
-                            .smc_protect_pending(result.exit_record.arg0)
-                            && self.settle_write_fault(result.exit_record.arg0))
+                    Self::ensure_runner(&mut self.runner)
+                        .resolve_write_fault(result.exit_record.arg0, || ntdll::delay(0))
                 };
                 if handled {
                     self.context.runtime.fault = runtime::fault::SynchronousFault::default();
@@ -827,7 +804,7 @@ fn record_slow_entry(target: u64, rsp: u64) {
             .dispatch_slow_function_entries
             .fetch_add(1, Ordering::Relaxed);
     }
-    if count % 4096 == 0 {
+    if count.is_multiple_of(4096) {
         let mut stack_bytes = [0_u8; 8];
         let stack_top = if crate::memory::read_process_memory(rsp, &mut stack_bytes).is_ok() {
             u64::from_le_bytes(stack_bytes)

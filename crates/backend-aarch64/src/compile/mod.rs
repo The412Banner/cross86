@@ -234,8 +234,8 @@ impl<'ctx> BlockCompiler<'ctx> {
             let lowered_at = read_counter(timed);
             Ok((output, optimized_at, codegen_at, codegen_timing, lowered_at))
         })();
-        if let Ok((output, optimized_at, codegen_at, codegen_timing, lowered_at)) = &result {
-            if tail_key.is_some() || self.observer.is_some() {
+        if let Ok((output, optimized_at, codegen_at, codegen_timing, lowered_at)) = &result
+            && (tail_key.is_some() || self.observer.is_some()) {
                 self.finish_compiled_side_effects(
                     tail_key,
                     request,
@@ -256,7 +256,6 @@ impl<'ctx> BlockCompiler<'ctx> {
                     *lowered_at,
                 );
             }
-        }
         ir.recycle(&buffers.ir);
         recycle_decoded(decoded, buffers);
         result.map(|(output, ..)| output)
@@ -361,9 +360,18 @@ impl<'ctx> BlockCompiler<'ctx> {
         source: &dyn CodeSource,
         buffers: &mut CompilationBuffers,
     ) -> Result<DecodedSuperBlock, BackendError> {
+        let abi = self
+            .context
+            .translation_options()
+            .guest_abi
+            .software_interrupt;
         decode_into(
             request,
             self.context.host_features(),
+            match abi {
+                crate::SoftwareInterruptAbi::Linux => x86_lifter::SoftwareInterruptAbi::Linux,
+                crate::SoftwareInterruptAbi::Windows => x86_lifter::SoftwareInterruptAbi::Windows,
+            },
             source,
             &mut buffers.decode_window,
             &mut buffers.decoded_instructions,
@@ -413,12 +421,7 @@ impl<'ctx> BlockCompiler<'ctx> {
                 deliver_pending_x87_exceptions: options.semantics.x87_exceptions.delivers_pending(),
                 strict_simd_alignment: options.strict_simd_alignment,
                 interrupt_polling: options.runtime_capabilities.interrupt_polling,
-                software_interrupt_abi: match options.guest_abi.software_interrupt {
-                    crate::SoftwareInterruptAbi::Linux => x86_lifter::SoftwareInterruptAbi::Linux,
-                    crate::SoftwareInterruptAbi::Windows => {
-                        x86_lifter::SoftwareInterruptAbi::Windows
-                    }
-                },
+                software_interrupt_abi: decoded.software_interrupt_abi,
                 x87_precision_guard: dynamic_x87.then_some(!reduced_x87),
                 x87_fast_stack,
                 x87_fast_stack_ext80,

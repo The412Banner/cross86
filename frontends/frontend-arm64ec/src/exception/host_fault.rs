@@ -193,7 +193,13 @@ unsafe fn reset_inner(
                     native.pc = host_pc;
                     return ResetAction::Continue;
                 }
-                if recover_smc_fault(exception, process) {
+                if native_write_address(exception).is_some_and(|address| {
+                    process.engine.handle_host_write_fault(
+                        address,
+                        &mut state.last_smc_restore,
+                        || ntdll::delay(0),
+                    )
+                }) {
                     return ResetAction::Continue;
                 }
                 break None;
@@ -230,7 +236,7 @@ fn recover_native_leaf_fault(
         return false;
     }
     // The first fault cleared the guard, and the guest has yet to see it.
-    if exception.exception_code as u32 == STATUS_GUARD_PAGE_VIOLATION {
+    if exception.exception_code == STATUS_GUARD_PAGE_VIOLATION {
         let page = exception.exception_information[1] as u64 & !(PAGE_BYTES - 1);
         if let Ok(info) = ntdll::query(page as usize) {
             let _ = ntdll::protect(
@@ -267,6 +273,16 @@ fn skip_exit_suspend_trap(native: &mut Arm64Context) -> bool {
     true
 }
 
+fn native_write_address(exception: &ExceptionRecord) -> Option<u64> {
+    let address = exception.exception_information[1] as u64;
+    (exception.exception_code == EXCEPTION_ACCESS_VIOLATION
+        && exception.exception_flags & 1 == 0
+        && (2..=15).contains(&exception.number_parameters)
+        && exception.exception_information[0] == EXCEPTION_WRITE_FAULT
+        && address != 0)
+        .then_some(address)
+}
+
 fn recover_callret_guard(
     exception: &ExceptionRecord,
     native: &mut Arm64Context,
@@ -296,14 +312,6 @@ fn recover_bitmap_probe(exception: &ExceptionRecord, native: &mut Arm64Context) 
         return false;
     }
     true
-}
-
-fn recover_smc_fault(exception: &ExceptionRecord, process: &process::Process) -> bool {
-    exception.exception_code == EXCEPTION_ACCESS_VIOLATION
-        && process
-            .engine
-            .handle_smc_fault(exception.exception_information[1] as u64)
-            .is_some()
 }
 
 fn recover_compiled_fault(
@@ -344,6 +352,7 @@ fn recover_compiled_fault(
         ],
     );
     if exception.exception_code == EXCEPTION_ACCESS_VIOLATION
+        && exception.number_parameters >= 2
         && matches!(site.kind, FaultKind::Memory { write: true, .. })
     {
         let fault_address = exception.exception_information[1] as u64;
@@ -463,4 +472,31 @@ unsafe extern "C" {
     static cross86_dispatch_bitmap_load: u8;
     static cross86_dynamic_bitmap_load: u8;
     fn NtContinueNative(context: *mut Arm64Context, alertable: u8) -> i32;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_continuable_write_violations_can_reopen_native_pages() {
+        let mut exception = ExceptionRecord::empty();
+        exception.exception_code = EXCEPTION_ACCESS_VIOLATION;
+        exception.exception_information[1] = 0x01ab_0808;
+        exception.number_parameters = 2;
+        for access in [0, 8] {
+            exception.exception_information[0] = access;
+            assert_eq!(native_write_address(&exception), None);
+        }
+        exception.exception_information[0] = EXCEPTION_WRITE_FAULT;
+        assert_eq!(native_write_address(&exception), Some(0x01ab_0808));
+        exception.number_parameters = 1;
+        assert_eq!(native_write_address(&exception), None);
+        exception.number_parameters = 2;
+        exception.exception_flags = 1;
+        assert_eq!(native_write_address(&exception), None);
+        exception.exception_flags = 0;
+        exception.exception_code = STATUS_GUARD_PAGE_VIOLATION;
+        assert_eq!(native_write_address(&exception), None);
+    }
 }

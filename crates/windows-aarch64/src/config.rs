@@ -205,7 +205,7 @@ fn environment_variable(name: &[u16]) -> Option<Vec<u16>> {
         return Some(Vec::new());
     }
     while status == STATUS_BUFFER_TOO_SMALL {
-        if value.length % size_of::<u16>() as u16 != 0 {
+        if !value.length.is_multiple_of(size_of::<u16>() as u16) {
             return None;
         }
         let mut buffer = vec![0_u16; usize::from(value.length) / size_of::<u16>()];
@@ -330,7 +330,7 @@ pub fn read_file(path: &[u16], max_bytes: usize) -> Result<Option<Vec<u8>>, Read
 
 #[cfg(target_arch = "aarch64")]
 fn unicode_string(value: &UnicodeString) -> Option<Vec<u16>> {
-    if value.buffer.is_null() || value.length % size_of::<u16>() as u16 != 0 {
+    if value.buffer.is_null() || !value.length.is_multiple_of(size_of::<u16>() as u16) {
         return None;
     }
     let length = usize::from(value.length) / size_of::<u16>();

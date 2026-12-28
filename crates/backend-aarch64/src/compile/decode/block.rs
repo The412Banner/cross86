@@ -57,6 +57,17 @@ impl DecodedBlock {
         self.stop
     }
 
+    pub(super) const fn external_fallthrough(&self) -> bool {
+        match self.stop {
+            DecodeStop::Control | DecodeStop::Boundary => false,
+            DecodeStop::ExternalFallthrough | DecodeStop::Budget | DecodeStop::EndOfRange => true,
+        }
+    }
+
+    pub(super) fn end_at_boundary(&mut self) -> DecodeStop {
+        core::mem::replace(&mut self.stop, DecodeStop::Boundary)
+    }
+
     pub(super) const fn inlined_call(&self) -> Option<usize> {
         if self.inlined_call == NO_INLINED_CALL {
             None
@@ -125,8 +136,7 @@ impl DecodedBlock {
         self.instructions.end = instruction_start;
         let end = self.end;
         self.end = guest_rip;
-        let stop = self.stop;
-        self.stop = DecodeStop::Boundary;
+        let stop = self.end_at_boundary();
         let code = self.code.as_mut().map(|code| {
             let offset = usize::try_from(guest_rip - self.start)
                 .unwrap_or_else(|_| unreachable!("decoded block offsets fit usize"));
@@ -196,6 +206,7 @@ pub(super) struct BlockDecoder<'source> {
     mode: aarch64_ir::GuestMode,
     bitness: u32,
     features: HostFeatures,
+    pub(super) software_interrupt_abi: x86_lifter::SoftwareInterruptAbi,
     cached_range: Option<GuestRange>,
 }
 
@@ -204,6 +215,7 @@ impl<'source> BlockDecoder<'source> {
         source: &'source dyn CodeSource,
         mode: GuestMode,
         features: HostFeatures,
+        software_interrupt_abi: x86_lifter::SoftwareInterruptAbi,
     ) -> Self {
         let bitness = match mode {
             GuestMode::X86_64 => 64,
@@ -214,12 +226,18 @@ impl<'source> BlockDecoder<'source> {
             mode: crate::compile::guest_mode(mode),
             bitness,
             features,
+            software_interrupt_abi,
             cached_range: None,
         }
     }
 
     pub(super) const fn bitness(&self) -> u32 {
         self.bitness
+    }
+
+    #[inline]
+    fn classify(&self, instruction: &Instruction) -> x86_lifter::DecodeInfo {
+        x86_lifter::classify_decode_with_abi(self.mode, instruction, self.software_interrupt_abi)
     }
 
     fn decode_instruction(
@@ -395,7 +413,7 @@ impl<'source> BlockDecoder<'source> {
                 let candidate = self.decode_instruction(decoder, window);
                 let (instruction, info, spanning) = match candidate {
                     Ok(instruction) => {
-                        let info = x86_lifter::classify_decode(self.mode, &instruction);
+                        let info = self.classify(&instruction);
                         if !info.supported && instructions.len() != state.instruction_start {
                             stop = Some(DecodeStop::ExternalFallthrough);
                             break;
@@ -414,7 +432,7 @@ impl<'source> BlockDecoder<'source> {
                             } => {
                                 let (instruction, bytes) =
                                     self.decode_spanning_instruction(rip, state.range.end)?;
-                                let info = x86_lifter::classify_decode(self.mode, &instruction);
+                                let info = self.classify(&instruction);
                                 (instruction, info, Some(bytes))
                             }
                             error => return Err(error),
@@ -430,8 +448,7 @@ impl<'source> BlockDecoder<'source> {
                     break;
                 }
 
-                let control =
-                    instruction.flow_control() != FlowControl::Next && !info.is_next_ip_branch;
+                let control = info.flow_control != FlowControl::Next && !info.is_next_ip_branch;
                 let semantic = info.ends_block;
                 if state.code_start.is_some() {
                     code.extend_from_slice(match &spanning {
@@ -579,7 +596,7 @@ impl<'source> BlockDecoder<'source> {
             if decoder.position() > end_pos {
                 return None;
             }
-            let info = x86_lifter::classify_decode(self.mode, &instruction);
+            let info = self.classify(&instruction);
             if info.has_static_trap
                 || !info.supported
                 || matches!(
@@ -592,7 +609,7 @@ impl<'source> BlockDecoder<'source> {
             {
                 return None;
             }
-            if instruction.flow_control() == FlowControl::Return {
+            if info.flow_control == FlowControl::Return {
                 if count == 0
                     || instruction.op_count() != 0
                     || x86_lifter::near_return_type(self.mode, instruction.code())
@@ -626,7 +643,7 @@ impl<'source> BlockDecoder<'source> {
                 instructions.extend_from_slice(&decoded[..count]);
                 return Some((start_len..instructions.len(), target, end));
             }
-            if instruction.flow_control() == FlowControl::ConditionalBranch
+            if info.flow_control == FlowControl::ConditionalBranch
                 && cold_branch_target.is_none()
                 && !info.starts_block
                 && matches!(
@@ -650,10 +667,7 @@ impl<'source> BlockDecoder<'source> {
                 count += 1;
                 continue;
             }
-            if instruction.flow_control() != FlowControl::Next
-                || info.starts_block
-                || info.ends_block
-            {
+            if info.flow_control != FlowControl::Next || info.starts_block || info.ends_block {
                 return None;
             }
             decoded[count] = instruction;
@@ -1010,6 +1024,59 @@ const fn is_prefix(byte: u8, bitness: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced_x86::Mnemonic;
+
+    #[test]
+    fn detects_implicit_conditional_and_explicit_memory_writes() {
+        let stores: &[(Mnemonic, &[u8])] = &[
+            (Mnemonic::Push, &[0x50]),
+            (Mnemonic::Pop, &[0x8f, 0x00]),
+            (Mnemonic::Enter, &[0xc8, 0x10, 0, 0]),
+            (Mnemonic::Call, &[0xe8, 0, 0, 0, 0]),
+            (Mnemonic::Call, &[0xff, 0x10]),
+            (Mnemonic::Xchg, &[0x87, 0x08]),
+            (Mnemonic::Cmpxchg, &[0xf0, 0x0f, 0xb1, 0x08]),
+            (Mnemonic::Cmpxchg8b, &[0x0f, 0xc7, 0x08]),
+            (Mnemonic::Movsb, &[0xf3, 0xa4]),
+            (Mnemonic::Stosd, &[0xf3, 0xab]),
+            (Mnemonic::Maskmovdqu, &[0x66, 0x0f, 0xf7, 0xc1]),
+            (Mnemonic::Vmaskmovps, &[0xc4, 0xe2, 0x71, 0x2e, 0x00]),
+            (Mnemonic::Xsave, &[0x0f, 0xae, 0x20]),
+            (Mnemonic::Fxsave, &[0x0f, 0xae, 0x00]),
+            (Mnemonic::Stmxcsr, &[0x0f, 0xae, 0x18]),
+            (Mnemonic::Fnstcw, &[0xd9, 0x38]),
+            (Mnemonic::Fnstsw, &[0xdd, 0x38]),
+            (Mnemonic::Fnstenv, &[0xd9, 0x30]),
+            (Mnemonic::Fnsave, &[0xdd, 0x30]),
+            (Mnemonic::Fist, &[0xdb, 0x10]),
+            (Mnemonic::Fistp, &[0xdb, 0x18]),
+            (Mnemonic::Fisttp, &[0xdb, 0x08]),
+            (Mnemonic::Fst, &[0xd9, 0x10]),
+            (Mnemonic::Fstp, &[0xd9, 0x18]),
+        ];
+        for bits in [32, 64] {
+            for &(mnemonic, bytes) in stores {
+                let inst = Decoder::new(bits, bytes, DecoderOptions::AMD).decode();
+                assert_eq!(inst.mnemonic(), mnemonic);
+                assert!(writes_memory(&inst), "{bits}-bit {:?}", inst.code());
+            }
+        }
+    }
+
+    #[test]
+    fn branches_and_memory_divisors_do_not_write_memory() {
+        for bytes in [
+            [0x75, 0xfe],
+            [0xe2, 0xfe],
+            [0xeb, 0xfe],
+            [0xf7, 0x30],
+            [0xf7, 0x38],
+        ] {
+            let inst = Decoder::new(64, &bytes, DecoderOptions::AMD).decode();
+            assert!(!inst.is_invalid());
+            assert!(!writes_memory(&inst), "{:?}", inst.code());
+        }
+    }
 
     #[test]
     fn invalid_lock_decodes_as_invalid_opcode_trap() {

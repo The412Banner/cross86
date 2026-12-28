@@ -124,9 +124,7 @@ impl State {
             return;
         }
         let len = self.transfer_ring.len();
-        let start = (len == TRANSFER_RING_CAPACITY)
-            .then_some(self.transfer_ring_next)
-            .unwrap_or(0);
+        let start = if len == TRANSFER_RING_CAPACITY { self.transfer_ring_next } else { 0 };
         for offset in 0..len {
             let record = self.transfer_ring[(start + offset) % len];
             self.transfer_buffer.extend_from_slice(match record.event {

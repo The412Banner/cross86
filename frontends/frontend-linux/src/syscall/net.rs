@@ -550,8 +550,8 @@ impl GuestControlOutput {
                 for fd in converted.dropped_fds {
                     hostcalls::close_quietly(fd);
                 }
-                if *guest_addr != 0 && !converted.bytes.is_empty() {
-                    if let Err(errno) = process
+                if *guest_addr != 0 && !converted.bytes.is_empty()
+                    && let Err(errno) = process
                         .write_memory(*guest_addr, &converted.bytes)
                         .map_err(map_memory_error_for_guest)
                     {
@@ -560,7 +560,6 @@ impl GuestControlOutput {
                         }
                         return Err(errno);
                     }
-                }
                 let flags = if converted.truncated {
                     host_flags | MSG_CTRUNC
                 } else {

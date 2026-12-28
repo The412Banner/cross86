@@ -524,7 +524,7 @@ impl NamedPipeConnector {
         let writable = ntdll::map_named_shared_section(&name, length)?;
         let image = unsafe {
             SharedImage::open(
-                writable.bytes_mut_unchecked(),
+                &mut *writable.bytes_mut_ptr(),
                 key.namespace.digest(),
                 key.image,
                 archive.archive_digest,
@@ -690,11 +690,10 @@ fn shared_entry(
                     if owner_writer == SharedWriter::default() {
                         break;
                     }
-                    if attempt == 0 && !ntdll::cache_writer_is_alive(owner_writer) {
-                        if unsafe { owner.image.reclaim_writer(shared_key, owner_writer) } {
+                    if attempt == 0 && !ntdll::cache_writer_is_alive(owner_writer)
+                        && unsafe { owner.image.reclaim_writer(shared_key, owner_writer) } {
                             continue;
                         }
-                    }
                     busy = true;
                     break;
                 }
@@ -867,11 +866,11 @@ fn publish_queued(
     namespace: Digest,
     batch: Vec<QueuedArtifact>,
 ) {
-    if !clients.contains_key(&namespace) {
+    if let alloc::collections::btree_map::Entry::Vacant(entry) = clients.entry(namespace) {
         let Some(client) = connector.connect_client(namespace) else {
             return;
         };
-        clients.insert(namespace, client);
+        entry.insert(client);
     }
     let artifacts = batch
         .into_iter()
@@ -915,7 +914,7 @@ fn mapped_entry(
         if !archive_entry.relocated.load(Ordering::Relaxed) {
             // SAFETY: relocation_lock serializes archive writes, and this entry is not published
             // until the release store below. Entry code ranges never overlap.
-            let bytes = unsafe { owner.mapping.bytes_mut_unchecked() };
+            let bytes = unsafe { &mut *owner.mapping.bytes_mut_ptr() };
             archive_entry.layout.apply_relocations(bytes, bases).ok()?;
             let code = archive_entry.layout.code_range();
             ntdll::flush_instruction_cache(owner.mapping.address() + code.start, code.len());

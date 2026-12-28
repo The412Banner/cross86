@@ -720,13 +720,12 @@ pub(super) fn scan_windows(instructions: &[Instruction], mode: X87WindowMode) ->
             }
         } else if is_window_passthrough(inst, class) {
             continue;
-        } else if let Some(builder) = current.take() {
-            if !reads_x87_exception_status(inst, builder.last_x87_class)
+        } else if let Some(builder) = current.take()
+            && !reads_x87_exception_status(inst, builder.last_x87_class)
                 && let Some(finished) = builder.finish(mode)
             {
                 windows.push(finished);
             }
-        }
     }
 
     if let Some(finished) = current.take().and_then(|b| b.finish(mode)) {

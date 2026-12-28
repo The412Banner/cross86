@@ -294,8 +294,8 @@ where
         return 0;
     }
     let thread = unsafe { &mut *thread_ptr.cast::<EngineThread<'_, B, F, T>>() };
-    if let Some(site_addr) = link_site_addr(record_ptr) {
-        if let Some(exit) = thread.engine.backend.link_exit(site_addr) {
+    if let Some(site_addr) = link_site_addr(record_ptr)
+        && let Some(exit) = thread.engine.backend.link_exit(site_addr) {
             let target_rip = if exit.target_rip == 0 && exit.exit_tag == ExitTag::Call {
                 guest_context.rip
             } else {
@@ -304,7 +304,6 @@ where
             set_link_exit_record(guest_context, target_rip, exit.exit_rip, exit.exit_tag);
             guest_context.runtime.jit_miss_link_site = site_addr;
         }
-    }
     0
 }
 

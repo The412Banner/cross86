@@ -1,6 +1,40 @@
 use super::*;
 use crate::support::is_terminator;
-use crate::{AdxSem, BitTestSem, DescriptorTableSem, TimestampSem};
+use crate::{AdxSem, BitTestSem, DescriptorTableSem};
+
+#[test]
+fn serialize_is_confined_to_group_7_e8() {
+    use iced_x86::{Decoder, DecoderOptions};
+
+    for (mode, bits) in [(GuestMode::X86, 32), (GuestMode::X86_64, 64)] {
+        let decode =
+            |bytes: &[u8]| Decoder::with_ip(bits, bytes, 0x1000, DecoderOptions::AMD).decode();
+        for modrm in 0xe8..=0xef {
+            let inst = decode(&[0x0f, 0x01, modrm]);
+            match modrm {
+                0xe8 => {
+                    assert!(supports_in_mode(mode, &inst));
+                    assert_eq!(
+                        instruction_class(inst.code()),
+                        InstClass::Fence(aarch64_ir::FenceKind::Serialize)
+                    );
+                }
+                0xee | 0xef => assert_eq!(
+                    instruction_class(inst.code()),
+                    InstClass::Trap(aarch64_ir::TrapKind::InvalidOpcode)
+                ),
+                _ => assert!(!supports_in_mode(mode, &inst), "{bits} {modrm:02x}"),
+            }
+        }
+        for prefix in [0xf2, 0xf3] {
+            let inst = decode(&[prefix, 0x0f, 0x01, 0xe8]);
+            assert!(!matches!(
+                instruction_class(inst.code()),
+                InstClass::Fence(_)
+            ));
+        }
+    }
+}
 
 #[test]
 fn classifies_scalar_and_control_families_exactly() {
@@ -45,11 +79,11 @@ fn classifies_scalar_and_control_families_exactly() {
     assert_eq!(instruction_class(Code::Endbr64), InstClass::Nop);
     assert_eq!(
         instruction_class(Code::Rdtsc),
-        InstClass::ReadTimestamp(TimestampSem::Counter)
+        InstClass::ReadTimestamp(aarch64_ir::TimestampOrder::Relaxed)
     );
     assert_eq!(
         instruction_class(Code::Rdtscp),
-        InstClass::ReadTimestamp(TimestampSem::CounterAux)
+        InstClass::ReadTimestamp(aarch64_ir::TimestampOrder::PriorLoads)
     );
     assert_eq!(instruction_class(Code::Umonitor_r16), InstClass::Umonitor);
     assert_eq!(instruction_class(Code::Umonitor_r64), InstClass::Umonitor);
@@ -296,12 +330,12 @@ fn classifies_scalar_and_control_families_exactly() {
         let mut inst = Instruction::default();
         inst.set_code(code);
         assert!(ends_block(&inst));
-        assert!(!is_terminator(&inst));
+        assert!(!is_terminator(&inst, crate::SoftwareInterruptAbi::Linux));
     }
     let mut ldmxcsr = Instruction::default();
     ldmxcsr.set_code(Code::Ldmxcsr_m32);
     assert!(ends_block(&ldmxcsr));
-    assert!(!is_terminator(&ldmxcsr));
+    assert!(!is_terminator(&ldmxcsr, crate::SoftwareInterruptAbi::Linux));
     for (code, semantic) in [
         (Code::Aaa, LegacyAdjustSem::Aaa),
         (Code::Aad_imm8, LegacyAdjustSem::Aad),
@@ -363,6 +397,8 @@ fn classifies_scalar_and_control_families_exactly() {
         Code::Wrpkru,
         Code::Monitorq,
         Code::Mwait,
+        Code::Vmcall,
+        Code::Vmmcall,
     ] {
         assert_eq!(
             instruction_class(code),

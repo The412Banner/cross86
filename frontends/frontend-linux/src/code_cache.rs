@@ -614,14 +614,14 @@ fn publish_queued(
         if artifacts.is_empty() {
             continue;
         }
-        if !clients.contains_key(&namespace) {
+        if let alloc::collections::btree_map::Entry::Vacant(entry) = clients.entry(namespace) {
             let Some(stream) = LinuxStream::connect(endpoint) else {
                 continue;
             };
             let Ok(client) = CacheClient::connect_transport(stream, namespace) else {
                 continue;
             };
-            clients.insert(namespace, client);
+            entry.insert(client);
         }
         if clients
             .get_mut(&namespace)

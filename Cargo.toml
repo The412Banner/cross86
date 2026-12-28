@@ -34,6 +34,9 @@ unsafe_op_in_unsafe_fn = "forbid"
 unwrap_used = "deny"
 expect_used = "deny"
 todo = "deny"
+dbg_macro = "deny"
+redundant_clone = "warn"
+missing_safety_doc = "allow"
 
 [workspace.dependencies]
 aarch64-asm = { path = "crates/aarch64-asm" }

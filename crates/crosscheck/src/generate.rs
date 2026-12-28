@@ -1928,7 +1928,7 @@ pub fn deterministic_gather_fault_cases(
             };
 
             let index_reg = inst.memory_index();
-            let index = index_reg.number() as usize;
+            let index = index_reg.number();
             let vector_bytes = if index_reg.is_ymm() { 32 } else { 16 };
             let mut first_fault = case.clone();
             for lane in 0..vector_bytes / index_bytes {
@@ -1965,7 +1965,7 @@ pub fn deterministic_gather_fault_cases(
                 invalid_index,
             );
             let mask_reg = inst.op_register(2);
-            let mask = mask_reg.number() as usize;
+            let mask = mask_reg.number();
             partial_fault.request.xmm[mask] = [0; VECTOR_REG_SIZE];
             partial_fault.request.ymm_hi[mask] = [0; VECTOR_REG_SIZE];
             write_vector_lane(&mut partial_fault.request, mask, 0, data_bytes, u64::MAX);
@@ -2427,7 +2427,7 @@ fn build_targeted_vpblendw_case(
 
 fn set_u16_vector(request: &mut TestRequest, register: Register, words: [u16; 8], wide: bool) {
     let index = if register.is_xmm() || register.is_ymm() {
-        register.number() as usize
+        register.number()
     } else {
         unreachable!("VPBLENDW test uses an XMM/YMM register")
     };
@@ -2573,11 +2573,10 @@ pub fn deterministic_simd_exception_hazard_cases(
             }
         }
     }
-    if available_features.contains(X86Features::AVX | X86Features::FMA3) {
-        if let Some(case) = build_fma_exception_priority_case(rng, guest_mode, DEFAULT_MXCSR) {
+    if available_features.contains(X86Features::AVX | X86Features::FMA3)
+        && let Some(case) = build_fma_exception_priority_case(rng, guest_mode, DEFAULT_MXCSR) {
             cases.push(case);
         }
-    }
     cases
 }
 
@@ -2796,11 +2795,10 @@ fn deterministic_case_for_code(
         return Some(case);
     }
 
-    if let Some(case) = control_flow::deterministic_case_for_code(guest_mode, rng, code) {
-        if requested_code_matches_program(code, &case.instructions) {
+    if let Some(case) = control_flow::deterministic_case_for_code(guest_mode, rng, code)
+        && requested_code_matches_program(code, &case.instructions) {
             return Some(case);
         }
-    }
 
     if guest_mode == GuestMode::X86
         && let Some(inst) = deterministic_x86_instruction_for_code(rng, code)
@@ -5992,7 +5990,8 @@ fn build_implicit_memory_fault_cases(
     // Non-canonical under both 48-bit and LA57 user virtual-address models.
     // Some native x86 oracles enable LA57, where 1<<48 is still canonical.
     const NONCANONICAL: u64 = 0x0100_0000_0000_0000;
-    let specs: &[(&[u8], &[(usize, u64)])] = &[
+    type ImplicitFaultSpec<'a> = (&'a [u8], &'a [(usize, u64)]);
+    let specs: &[ImplicitFaultSpec<'_>] = &[
         (&[0x66, 0x0F, 0xF7, 0xCA], &[(7, NONCANONICAL)]), // maskmovdqu xmm1, xmm2 -> [rdi]
         (&[0xAC], &[(6, NONCANONICAL)]),                   // lodsb -> [rsi]
         (&[0xAA], &[(7, NONCANONICAL)]),                   // stosb -> [rdi]
@@ -7980,8 +7979,7 @@ fn build_lods_rep_cases(rng: &mut impl Rng, guest_mode: GuestMode) -> Vec<Genera
 
     let base = guest_mem_base(guest_mode) + 0x400;
     let mut cases = Vec::with_capacity(9);
-    for width in 0..4 {
-        let element = STRING_ELEM_BYTES[width];
+    for (width, &element) in STRING_ELEM_BYTES.iter().enumerate() {
         for backward in [false, true] {
             let source = if backward { base + 2 * element } else { base };
             let Ok(set_count) = Instruction::with2(Code::Mov_r64_imm64, Register::RCX, 3) else {
@@ -8347,8 +8345,8 @@ fn seed_gather_inputs(request: &mut TestRequest, inst: &Instruction) -> Option<(
         return None;
     }
 
-    let index = index_reg.number() as usize;
-    let mask = mask_reg.number() as usize;
+    let index = index_reg.number();
+    let mask = mask_reg.number();
     request.xmm[index] = [0; VECTOR_REG_SIZE];
     request.ymm_hi[index] = [0; VECTOR_REG_SIZE];
     request.xmm[mask] = [0; VECTOR_REG_SIZE];
@@ -10683,12 +10681,12 @@ fn apply_simple_stack_pointer_update(
 fn immediate_i64(inst: &Instruction, operand: u32) -> Option<i64> {
     Some(match inst.op_kind(operand) {
         OpKind::Immediate8 => i64::from(inst.immediate8()),
-        OpKind::Immediate8to16 => i64::from(inst.immediate8to16() as i16),
-        OpKind::Immediate8to32 => i64::from(inst.immediate8to32() as i32),
-        OpKind::Immediate8to64 => inst.immediate8to64() as i64,
+        OpKind::Immediate8to16 => i64::from(inst.immediate8to16()),
+        OpKind::Immediate8to32 => i64::from(inst.immediate8to32()),
+        OpKind::Immediate8to64 => inst.immediate8to64(),
         OpKind::Immediate16 => i64::from(inst.immediate16()),
         OpKind::Immediate32 => i64::from(inst.immediate32()),
-        OpKind::Immediate32to64 => inst.immediate32to64() as i64,
+        OpKind::Immediate32to64 => inst.immediate32to64(),
         OpKind::Immediate64 => inst.immediate64() as i64,
         _ => return None,
     })
@@ -11844,11 +11842,10 @@ fn build_flag_chain_case(
     // Partial-register merge shape: a narrow sub-register write followed by a
     // wide read of the enclosing register, which forces cross86 to reconcile a
     // partial write (and any lazy flags) with the merged full register.
-    if target_len >= 3 && (rng.next_u32() % 3) == 0 {
-        if let Some(case) = build_partial_reg_merge_case(rng, available_features, target_len) {
+    if target_len >= 3 && rng.next_u32().is_multiple_of(3)
+        && let Some(case) = build_partial_reg_merge_case(rng, available_features, target_len) {
             return Some(case);
         }
-    }
 
     let w = random_chain_width(rng);
     let mut instructions = Vec::with_capacity(target_len);
@@ -13076,11 +13073,10 @@ fn build_single_case_x86(
     allow_memory: bool,
     available_features: X86Features,
 ) -> Option<GeneratedCase> {
-    if rng.random::<bool>() {
-        if let Some(case) = build_targeted_single_case_x86(rng, allow_memory, available_features) {
+    if rng.random::<bool>()
+        && let Some(case) = build_targeted_single_case_x86(rng, allow_memory, available_features) {
             return Some(case);
         }
-    }
 
     let inst = match rng.random_range(0..if allow_memory { 4 } else { 3 }) {
         0 => random_flag_producer_x86(rng),
@@ -13097,11 +13093,10 @@ fn build_single_case_x64(
     allow_memory: bool,
     available_features: X86Features,
 ) -> Option<GeneratedCase> {
-    if rng.random::<bool>() {
-        if let Some(case) = build_targeted_single_case(rng, allow_memory, available_features) {
+    if rng.random::<bool>()
+        && let Some(case) = build_targeted_single_case(rng, allow_memory, available_features) {
             return Some(case);
         }
-    }
 
     let inst = match rng.random_range(0..if allow_memory { 4 } else { 3 }) {
         0 => random_flag_producer(rng),
@@ -13945,7 +13940,7 @@ pub(crate) fn build_string_rep_case(
     // + memory + fault metadata. The read-only granule only faults WRITES, so
     // read-only string ops instead walk the pointer off the end of the mapped
     // region to hit an unmapped read fault.
-    let (count, memory_setup) = if options.allow_faults && (rng.next_u32() % 3) == 0 {
+    let (count, memory_setup) = if options.allow_faults && rng.next_u32().is_multiple_of(3) {
         let back_elems = 1 + (rng.next_u32() % 3) as u64;
         let count = back_elems + 2 + (rng.next_u32() % 4) as u64;
         force_cld = true;
@@ -15037,7 +15032,7 @@ fn pick_sib_index(rng: &mut dyn RngCore) -> Register {
         Register::R14,
         Register::R15,
     ];
-    if (rng.next_u32() % 4) == 0 {
+    if rng.next_u32().is_multiple_of(4) {
         Register::None
     } else {
         pick_from(rng, &REGS)
@@ -15068,7 +15063,7 @@ fn pick_sib_disp(rng: &mut dyn RngCore) -> i32 {
 // Addressing matrix entry point for the memory/fault chains: mostly a plain
 // [base] (unchanged behavior), otherwise scaled-index and/or displaced forms.
 fn mem_at_or_sib(rng: &mut dyn RngCore, base: Register) -> MemoryOperand {
-    if (rng.next_u32() % 3) != 0 {
+    if !rng.next_u32().is_multiple_of(3) {
         return mem_at(base);
     }
     mem_sib(
@@ -15589,7 +15584,7 @@ fn random_committing_memory_inst_mem(
     // >=16-bit width (its bit index is taken mod the operand size).
     let has_bt = w != AtomicFocusWidth::W8;
     let n = 11 + has_bt as u32;
-    let inst = match rng.next_u32() % n {
+    match rng.next_u32() % n {
         0 => Instruction::with2(CHAIN_MOV_STORE[i], mem, reg),
         1 => return lock_mem_rmw_w(rng, CHAIN_ADD[i], w, mem),
         2 => return lock_mem_rmw_w(rng, CHAIN_SUB[i], w, mem),
@@ -15603,8 +15598,7 @@ fn random_committing_memory_inst_mem(
         10 => Instruction::with1(CHAIN_NOT[i], mem),
         _ => return lock_mem_bt_w(rng, w, mem),
     }
-    .unwrap_or_default();
-    inst
+    .unwrap_or_default()
 }
 
 fn lock_mem_rmw_w(
@@ -15741,7 +15735,7 @@ fn random_committing_memory_inst(rng: &mut dyn RngCore, base: Register) -> Instr
     // them here — including the bit-test family — is what turns the
     // read-only-page fault chain into a check for that recovery.
     let mem = mem_at_or_sib(rng, base);
-    let inst = match rng.next_u32() % 12 {
+    match rng.next_u32() % 12 {
         0 => Instruction::with2(Code::Mov_rm64_r64, mem, pick_data64(rng)),
         1 => return lock_mem_rmw(rng, Code::Add_rm64_r64, mem),
         2 => return lock_mem_rmw(rng, Code::Sub_rm64_r64, mem),
@@ -15755,8 +15749,7 @@ fn random_committing_memory_inst(rng: &mut dyn RngCore, base: Register) -> Instr
         10 => Instruction::with1(Code::Neg_rm64, mem),
         _ => Instruction::with1(Code::Not_rm64, mem),
     }
-    .unwrap_or_default();
-    inst
+    .unwrap_or_default()
 }
 
 fn lock_mem_rmw(rng: &mut dyn RngCore, c: Code, mem: MemoryOperand) -> Instruction {

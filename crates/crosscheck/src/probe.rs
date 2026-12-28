@@ -1482,12 +1482,11 @@ fn probe_small_rotate_zero_count_case(
     {
         return Some(false);
     }
-    if let Some((index, value)) = probe.secondary {
-        if mask_guest_value(guest_mode, response.gpr[index]) != mask_guest_value(guest_mode, value)
+    if let Some((index, value)) = probe.secondary
+        && mask_guest_value(guest_mode, response.gpr[index]) != mask_guest_value(guest_mode, value)
         {
             return Some(false);
         }
-    }
     if ((response.rflags ^ request.rflags) & PROBED_STATUS_FLAGS_MASK) != 0 {
         return Some(false);
     }
@@ -1506,11 +1505,10 @@ fn probe_x87_observable_case(
         return Some(false);
     }
 
-    if let Some(expected_ax_low16) = probe.expected_ax_low16 {
-        if (response.gpr[0] & 0xFFFF) != u64::from(expected_ax_low16) {
+    if let Some(expected_ax_low16) = probe.expected_ax_low16
+        && (response.gpr[0] & 0xFFFF) != u64::from(expected_ax_low16) {
             return Some(false);
         }
-    }
 
     if let Some(output_offset) = probe.output_offset {
         let ok = match probe.code {

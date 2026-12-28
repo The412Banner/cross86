@@ -506,7 +506,7 @@ fn fixed_ratio(numerator: u32, denominator: u32) -> TscRatio {
     if numerator == denominator {
         return TscRatio::IDENTITY;
     }
-    if numerator % denominator == 0 {
+    if numerator.is_multiple_of(denominator) {
         return TscRatio {
             multiplier: u64::from(numerator / denominator),
             shift: 0,

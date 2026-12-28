@@ -390,6 +390,7 @@ impl CpuidTable {
                 | (1 << 24) // FXSR
                 | (1 << 25) // SSE
                 | (1 << 26) // SSE2
+                | (1 << 28)
                 | (1 << 29), // TM
         }
     }
@@ -444,6 +445,9 @@ impl CpuidTable {
     }
 
     fn function_07h(&self, leaf: u32) -> CpuidResult {
+        const FSRM: u32 = 1 << 4;
+        const SERIALIZE: u32 = 1 << 14;
+
         if leaf != 0 {
             return CpuidResult::default();
         }
@@ -478,7 +482,7 @@ impl CpuidTable {
                 | (vpclmulqdq << 10)
                 | (1 << 22) // RDPID
                 | (self.has(HostFeatures::WFXT) << 5), // WAITPKG
-            edx: (1 << 4), // FSRM
+            edx: FSRM | SERIALIZE,
         }
     }
 
@@ -628,10 +632,11 @@ impl CpuidTable {
 
     fn function_8000_0008h(&self) -> CpuidResult {
         let cores_minus1 = self.cores.saturating_sub(1);
+        let apic_id_size = (u32::BITS - cores_minus1.leading_zeros()).min(0xf);
         CpuidResult {
             eax: 48 | (48 << 8),
             ebx: self.has(HostFeatures::CLZERO),
-            ecx: cores_minus1.min(0xff),
+            ecx: cores_minus1.min(0xff) | (apic_id_size << 12),
             edx: 0,
         }
     }
@@ -772,6 +777,36 @@ mod tests {
     }
 
     #[test]
+    fn leaf_1_htt_marks_logical_processor_count_valid() {
+        for cores in [1, 9] {
+            let table = CpuidTable::new(HostFeatures::empty(), cores, TscClock::raw());
+            let leaf1 = table.run(1, 0);
+            assert_ne!(leaf1.edx & (1 << 28), 0);
+            assert_eq!((leaf1.ebx >> 16) & 0xff, cores);
+        }
+    }
+
+    #[test]
+    fn extended_topology_reports_nc_and_apic_id_size() {
+        for (cores, nc, apic_id_size) in [
+            (0, 0, 0),
+            (1, 0, 0),
+            (2, 1, 1),
+            (4, 3, 2),
+            (8, 7, 3),
+            (9, 8, 4),
+            (16, 15, 4),
+            (256, 255, 8),
+            (257, 255, 9),
+        ] {
+            let table = CpuidTable::new(HostFeatures::empty(), cores, TscClock::raw());
+            let ecx = table.run(0x8000_0008, 0).ecx;
+            assert_eq!(ecx & 0xff, nc, "cores={cores}");
+            assert_eq!((ecx >> 12) & 0xf, apic_id_size, "cores={cores}");
+        }
+    }
+
+    #[test]
     fn topology_counts_saturate_at_their_cpuid_field_widths() {
         let table = CpuidTable::new(HostFeatures::empty(), u32::MAX, TscClock::raw());
         let leaf1 = table.run(0x01, 0);
@@ -784,7 +819,7 @@ mod tests {
         assert_eq!((shared_cache.eax >> 14) & 0xfff, 0xfff);
         assert_eq!(shared_cache.eax >> 26, 0x3f);
 
-        assert_eq!(table.run(0x8000_0008, 0).ecx, 0xff);
+        assert_eq!(table.run(0x8000_0008, 0).ecx, (0xf << 12) | 0xff);
     }
 
     #[test]
@@ -921,6 +956,13 @@ mod tests {
     fn adx_is_advertised_to_guests() {
         let table = CpuidTable::new(HostFeatures::empty(), 1, TscClock::raw());
         assert_ne!(table.run(7, 0).ebx & (1 << 19), 0);
+    }
+
+    #[test]
+    fn serialize_is_advertised_only_on_leaf_7_subleaf_zero() {
+        let table = default_table();
+        assert_ne!(table.run(7, 0).edx & (1 << 14), 0);
+        assert_eq!(table.run(7, 1).edx & (1 << 14), 0);
     }
 
     #[test]

@@ -2,6 +2,8 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use runtime::telemetry::Cross86Telemetry;
+use windows_aarch64::memory::allocation_affects_committed_pages;
+use windows_aarch64::threads::{ThreadRemoval, is_local_termination};
 
 use crate::abi::{
     Arm64EcContext, Arm64EcExtendedContext, CONTEXT_AMD64_FULL, CONTEXT_CONTROL_WORD, CONTEXT_CS,
@@ -15,7 +17,6 @@ use crate::cpu::SystemCpuInformation;
 use crate::deferred_invalidation::MetadataUpdateKind;
 use crate::eflags_sideband;
 use crate::memory_events::{self, EventKind, MemoryRange};
-use crate::process::ThreadRemoval;
 use crate::{call_checker, ntdll, process, thread};
 
 const fn align_up(offset: usize, align: usize) -> usize {
@@ -31,8 +32,8 @@ const CONTEXT_AMD64_OFFSET: usize = align_up(
 const THREAD_BLOCK_SIZE: usize =
     CONTEXT_AMD64_OFFSET + core::mem::size_of::<Arm64EcExtendedContext>();
 const _: () = {
-    assert!(THREAD_STATE_OFFSET % core::mem::align_of::<thread::ThreadState>() == 0);
-    assert!(CONTEXT_AMD64_OFFSET % core::mem::align_of::<Arm64EcExtendedContext>() == 0);
+    assert!(THREAD_STATE_OFFSET.is_multiple_of(core::mem::align_of::<thread::ThreadState>()));
+    assert!(CONTEXT_AMD64_OFFSET.is_multiple_of(core::mem::align_of::<Arm64EcExtendedContext>()));
     assert!(
         CONTEXT_AMD64_OFFSET >= THREAD_STATE_OFFSET + core::mem::size_of::<thread::ThreadState>()
     );
@@ -45,7 +46,6 @@ const THREAD_SUSPEND_RESUME: u32 = 0x0002;
 const THREAD_GET_CONTEXT: u32 = 0x0008;
 const THREAD_QUERY_INFORMATION: u32 = 0x0040;
 const MEM_RESET: u32 = 0x0008_0000;
-const MEM_RESET_UNDO: u32 = 0x0100_0000;
 const PAGE_EXECUTE_MASK: u32 = 0x10 | 0x20 | 0x40 | 0x80;
 const PAGE_WRITABLE_MASK: u32 = 0x04 | 0x08 | 0x40 | 0x80;
 #[unsafe(no_mangle)]
@@ -88,15 +88,17 @@ pub extern "system" fn ProcessInit() -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn ProcessTerm(_handle: *mut c_void, after: i32, _status: i32) {
+pub extern "system" fn ProcessTerm(handle: *mut c_void, after: i32, _status: i32) {
+    if !is_local_termination(handle) {
+        return;
+    }
     let Some(process) = process::get() else {
         return;
     };
     if after == 0 {
-        process.begin_termination();
+        process.begin_termination(current_thread_id().unwrap_or(0));
     } else {
         process.finish_termination();
-        crate::perf_map::flush();
     }
 }
 
@@ -352,8 +354,9 @@ pub extern "system" fn NotifyMemoryAlloc(
     after: i32,
     status: i32,
 ) {
+    let affects_pages = allocation_affects_committed_pages(allocation_type);
     if after == 0 {
-        if address.is_null() || size == 0 {
+        if !affects_pages || address.is_null() || size == 0 {
             let _ = memory_events::begin_without_invalidation(EventKind::Allocate, None);
         } else {
             let _ = memory_events::begin(EventKind::Allocate, range(address, size));
@@ -361,23 +364,19 @@ pub extern "system" fn NotifyMemoryAlloc(
         return;
     }
     let pending = memory_events::finish(EventKind::Allocate);
-    let reset = allocation_type & MEM_RESET != 0;
-    if status == STATUS_SUCCESS && allocation_type & MEM_RESET_UNDO == 0 {
-        crate::syscall_fastpath::invalidate();
+    if !affects_pages || status != STATUS_SUCCESS {
+        return;
     }
+    crate::syscall_fastpath::invalidate();
     if let Some(pending) = pending
-        && status == STATUS_SUCCESS
-        && allocation_type & MEM_RESET_UNDO == 0
-        && (reset || protection & PAGE_EXECUTE_MASK != 0)
+        && (allocation_type & MEM_RESET != 0 || protection & PAGE_EXECUTE_MASK != 0)
     {
-        update_cached_metadata(
-            pending.or_else(|| range(address, size)),
-            MetadataUpdateKind::Remove,
-        );
+        let affected = pending.or_else(|| range(address, size));
+        update_cached_metadata(affected, MetadataUpdateKind::Remove);
         record_invalidation(
             &Cross86Telemetry.arm64ec_alloc_requests,
             &Cross86Telemetry.arm64ec_alloc_removed,
-            invalidate_range(pending.or_else(|| range(address, size))),
+            invalidate_range(affected),
         );
     }
 }
@@ -420,6 +419,11 @@ pub extern "system" fn NotifyMemoryFree(
     if let Some(Some(pending)) = pending
         && status == STATUS_SUCCESS
     {
+        if let Some(process) = process::get() {
+            process
+                .engine
+                .memory_protection_changed(pending.start, pending.end);
+        }
         update_cached_metadata(Some(pending), MetadataUpdateKind::Remove);
         record_invalidation(
             &Cross86Telemetry.arm64ec_free_requests,
@@ -562,6 +566,11 @@ pub extern "system" fn NotifyUnmapViewOfSection(address: *mut c_void, after: i32
         if status == STATUS_SUCCESS {
             crate::syscall_fastpath::invalidate();
             if let Some(Some(pending)) = pending {
+                if let Some(process) = process::get() {
+                    process
+                        .engine
+                        .memory_protection_changed(pending.start, pending.end);
+                }
                 update_cached_metadata(Some(pending), MetadataUpdateKind::Remove);
                 let _ = invalidate_range(Some(pending));
             }
@@ -735,12 +744,8 @@ fn record_invalidation(requests: &AtomicU64, removed: &AtomicU64, result: Option
 }
 
 fn invalidate_range(range: Option<MemoryRange>) -> Option<usize> {
-    let Some(range) = range else {
-        return None;
-    };
-    let Some(process) = process::get() else {
-        return None;
-    };
+    let range = range?;
+    let process = process::get()?;
     if ntdll::uses_wine_synchronous_notifications() {
         process.defer_code_invalidation(range.start, range.end);
         return Some(0);
@@ -769,9 +774,7 @@ fn invalidate_range_reusable_preserving_images(range: Option<MemoryRange>) -> Op
 }
 
 fn invalidate_code(address: *const c_void, size: usize) -> Option<usize> {
-    let Some(process) = process::get() else {
-        return None;
-    };
+    let process = process::get()?;
     if address.is_null() {
         update_cached_metadata(None, MetadataUpdateKind::Poison);
         if ntdll::uses_wine_synchronous_notifications() {
@@ -780,9 +783,7 @@ fn invalidate_code(address: *const c_void, size: usize) -> Option<usize> {
         }
         return Some(process.engine.invalidate_all());
     }
-    let Some(range) = range(address.cast_mut(), size) else {
-        return None;
-    };
+    let range = range(address.cast_mut(), size)?;
     update_cached_metadata(Some(range), MetadataUpdateKind::Poison);
     if ntdll::uses_wine_synchronous_notifications() {
         process.defer_engine_invalidation(range.start, range.end);

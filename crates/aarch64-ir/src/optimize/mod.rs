@@ -5,6 +5,7 @@ mod dead_state;
 mod extract_bits;
 mod guest_addresses;
 mod memory_forward;
+mod sha1;
 mod shift_alu;
 mod signed_loads;
 mod vector_zero;
@@ -76,6 +77,9 @@ pub fn optimize_pooled_with_apflg(
     }
     if superblock.has_hint(hints::YMM_HIGH) {
         vector_zero::forward(superblock, pool);
+    }
+    if superblock.has_hint(hints::REVERSE_DWORDS) {
+        sha1::combine(superblock);
     }
     dead_flags::eliminate_with_apflg(
         superblock,
@@ -284,7 +288,7 @@ fn is_cheap_mul_immediate(value: u64, is_64: bool) -> bool {
     } else {
         i64::from(value as i32)
     };
-    if matches!(signed, -1 | 0 | 1) {
+    if matches!(signed, -1..=1) {
         return true;
     }
     let abs = signed.unsigned_abs();

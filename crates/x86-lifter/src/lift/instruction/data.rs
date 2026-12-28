@@ -1,5 +1,6 @@
 use aarch64_ir::{
-    AccessSize, ElementSize, FlagMask, GuestMode, NzcvCondition, StateSlot, Type, VectorLane,
+    AccessSize, ElementSize, FlagMask, GuestMode, NzcvCondition, StateSlot, TimestampOrder, Type,
+    VectorLane,
 };
 use iced_x86::{Code, OpKind, Register};
 
@@ -220,23 +221,40 @@ impl LiftCtx<'_, '_> {
             .map_err(Into::into)
     }
 
-    pub(super) fn read_timestamp(&mut self, kind: crate::TimestampSem) -> Result<(), LiftError> {
-        let order = match kind {
-            crate::TimestampSem::Counter => aarch64_ir::TimestampOrder::Relaxed,
-            crate::TimestampSem::CounterAux => aarch64_ir::TimestampOrder::PriorLoads,
-        };
+    pub(super) fn read_timestamp(&mut self, order: TimestampOrder) -> Result<(), LiftError> {
         let timestamp = self.block.read_timestamp(self.source, Type::I64, order)?;
-        let count = self.block.immediate(self.source, Type::I8, 32)?;
-        let high = self
-            .block
-            .shift_right(self.source, timestamp, count, Type::I64)?;
-        let low = self.block.truncate(self.source, timestamp, Type::I32)?;
-        let high = self.block.truncate(self.source, high, Type::I32)?;
+        let (low, high) = match self.mode {
+            GuestMode::X86 => {
+                let mut half = |lsb| {
+                    let range = aarch64_ir::BitRange::new(lsb, 32)
+                        .unwrap_or_else(|| unreachable!("timestamp half fits in 64 bits"));
+                    self.block
+                        .extract_bits(self.source, timestamp, Type::I32, range)
+                };
+                (half(0)?, half(32)?)
+            }
+            GuestMode::X86_64 if order == TimestampOrder::RawCounter => {
+                let rax = self.gpr(Register::RAX)?;
+                return self
+                    .state
+                    .write_gpr(self.block, self.source, rax, timestamp);
+            }
+            GuestMode::X86_64 => {
+                let count = self.block.immediate(self.source, Type::I8, 32)?;
+                let high = self
+                    .block
+                    .shift_right(self.source, timestamp, count, Type::I64)?;
+                (
+                    self.block.truncate(self.source, timestamp, Type::I32)?,
+                    self.block.truncate(self.source, high, Type::I32)?,
+                )
+            }
+        };
         let eax = self.gpr(Register::EAX)?;
         let edx = self.gpr(Register::EDX)?;
         self.state.write_gpr(self.block, self.source, eax, low)?;
         self.state.write_gpr(self.block, self.source, edx, high)?;
-        if kind == crate::TimestampSem::CounterAux {
+        if order == TimestampOrder::PriorLoads {
             let processor_id =
                 self.block
                     .immediate(self.source, Type::I32, u64::from(self.processor_id))?;

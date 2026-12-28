@@ -449,14 +449,32 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
         &mut self,
         guest_mode: GuestMode,
         guest_context: &GuestContext,
-    ) {
+    ) -> Option<(u64, u64)> {
         let invalidation = match guest_mode {
             GuestMode::X86_64 => self
                 .pre_x64_syscall_cache_invalidation(CapturedX64SyscallArgs::capture(guest_context)),
             GuestMode::X86 => self
                 .pre_x86_syscall_cache_invalidation(CapturedX86SyscallArgs::capture(guest_context)),
         };
-        self.apply_cache_invalidation_request(invalidation);
+        let (start, end) = match invalidation {
+            CacheInvalidation::Clean => return None,
+            CacheInvalidation::Range { start, end } => (start, end),
+            CacheInvalidation::All => {
+                self.thread_engine.shared().invalidate_all();
+                (0, u64::MAX)
+            }
+        };
+        let prep = self.thread_engine.shared().begin_memory_protect(start, end);
+        if prep.pinned {
+            Some((start, end))
+        } else {
+            if let CacheInvalidation::Range { start, end } = invalidation {
+                self.thread_engine
+                    .shared()
+                    .invalidate_guest_range(start, end);
+            }
+            None
+        }
     }
 
     fn pre_x64_syscall_cache_invalidation(
@@ -544,8 +562,16 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
         Some((start & page_mask, end))
     }
 
-    fn apply_cache_invalidation(&mut self) {
-        self.apply_cache_invalidation_request(self.syscall_dispatcher.take_cache_invalidation());
+    fn apply_cache_invalidation(&mut self, pinned: Option<(u64, u64)>) {
+        let invalidation = self.syscall_dispatcher.take_cache_invalidation();
+        if let Some((start, end)) = pinned {
+            self.thread_engine.shared().end_memory_protect(
+                start,
+                end,
+                invalidation != CacheInvalidation::Clean,
+            );
+        }
+        self.apply_cache_invalidation_request(invalidation);
     }
 
     fn apply_cache_invalidation_request(&mut self, invalidation: CacheInvalidation) {
@@ -584,10 +610,10 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
             return false;
         }
         let signal = pending.trailing_zeros() as i32 + 1;
-        if !self
+        if self
             .process
             .signal_action(signal)
-            .is_some_and(|action| action.flags & libc::SA_RESTART as u64 != 0)
+            .is_none_or(|action| action.flags & libc::SA_RESTART as u64 == 0)
         {
             return false;
         }
@@ -736,9 +762,13 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                 return Ok(LinuxRunState::Stopped(execution));
             };
             if exit_tag == ExitTag::WriteFault {
-                if self
-                    .thread_engine
-                    .handle_smc_fault(execution.exit_record.arg0)
+                if guest_context.runtime.fault.exception_cause()
+                    == Some(ExceptionCause::MemoryProtection)
+                    && self
+                        .thread_engine
+                        .resolve_write_fault(execution.exit_record.arg0, || {
+                            let _ = crate::hostcalls::sched_yield();
+                        })
                 {
                     guest_context.runtime.fault = SynchronousFault::default();
                     continue;
@@ -765,6 +795,14 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                 )));
             }
             match exit_tag {
+                ExitTag::Cpuid if self.thread().cpuid_faulting() => {
+                    guest_context.rip = execution.exit_record.rip;
+                    execution.exit_record =
+                        ExitRecord::with_tag_rip(ExitTag::Trap, execution.exit_record.rip);
+                    execution.synchronous_fault =
+                        Some(SynchronousFault::exception_with_code(TrapVector::Gp, 0));
+                    return Ok(LinuxRunState::Fault(execution));
+                }
                 ExitTag::Cpuid => {
                     unsafe {
                         // SAFETY: the runner owns the context and installs the
@@ -914,13 +952,14 @@ impl<'a> LinuxProcessRunner<'a, LinuxBackend> {
                         }
                         continue;
                     }
-                    self.apply_pre_syscall_cache_invalidation(syscall_mode, guest_context);
+                    let pinned =
+                        self.apply_pre_syscall_cache_invalidation(syscall_mode, guest_context);
                     let syscall_outcome = self.syscall_dispatcher.dispatch(
                         syscall_mode,
                         self.thread_engine.frontend_thread_mut(),
                         guest_context,
                     );
-                    self.apply_cache_invalidation();
+                    self.apply_cache_invalidation(pinned);
                     match syscall_outcome {
                         LinuxSyscallOutcome::Continue => {
                             if self.restart_syscall_after_signal(
@@ -1263,7 +1302,7 @@ mod tests {
     };
     use alloc::ffi::CString;
     use backend_aarch64::{HostFeatures, TranslationOptions};
-    use runtime::code::CodeHeapConfig;
+    use runtime::code::{BlockBudget, CodeHeapConfig};
     use runtime::execution::EngineConfig;
     use runtime::frontend::GuestMode;
 
@@ -1282,6 +1321,297 @@ mod tests {
         process: LinuxProcess,
     ) -> LinuxProcessRunner<'a, LinuxBackend> {
         LinuxProcessRunner::new(runtime.engine(), runtime.backend().as_ref(), process)
+    }
+
+    #[test]
+    fn smc_backward_retranslation() {
+        let body = [
+            0xb8, 0x11, 0, 0, 0, 0x85, 0xc9, 0x74, 0x0b, 0x80, 0x35, 0xf1, 0xff, 0xff, 0xff, 0x33,
+            0xff, 0xc9, 0xeb, 0xec, 0xc3,
+        ];
+        for block_limit in [2, 3, 8] {
+            let process = LinuxProcess::new(GuestMode::X86_64);
+            let size = process.host_page_size();
+            let base = process
+                .map_anonymous(
+                    None,
+                    size,
+                    MappingPerms::READ | MappingPerms::WRITE | MappingPerms::EXEC,
+                    None,
+                )
+                .unwrap_or_else(|err| panic!("map code: {err}"));
+            let done = base + body.len() as u64;
+            let stack = base + size - 8;
+            process
+                .write_memory(base, &body)
+                .and_then(|()| process.write_memory(done, &[0xcc]))
+                .and_then(|()| process.write_memory(stack, &done.to_le_bytes()))
+                .unwrap_or_else(|err| panic!("write guest memory: {err}"));
+            let runtime = LinuxRuntime::new(
+                process,
+                HostFeatures::default(),
+                TranslationOptions::default(),
+                EngineConfig::default().with_block_budget(BlockBudget {
+                    block_limit,
+                    ..BlockBudget::DEFAULT
+                }),
+                CodeHeapConfig::default(),
+            );
+            let mut runner = runtime.new_runner();
+            for (iterations, expected) in [(0, 0x11), (31, 0x22), (32, 0x22), (1, 0x11)] {
+                let mut guest = GuestContext::default();
+                guest.gpr[Gpr::Rcx.index()] = iterations;
+                guest.gpr[Gpr::Rsp.index()] = stack;
+                guest.rip = base;
+                let state = runner
+                    .run_until_block(&mut guest)
+                    .unwrap_or_else(|err| panic!("run guest: {err:?}"));
+                let LinuxRunState::Fault(result) = state else {
+                    panic!("expected breakpoint after ret, got {state:?}");
+                };
+                assert_eq!(
+                    result
+                        .synchronous_fault
+                        .and_then(|fault| fault.trap_vector()),
+                    Some(TrapVector::Bp)
+                );
+                let engine = runtime.engine();
+                if iterations == 0 {
+                    assert!(engine.has_smc_write_guard(base));
+                } else {
+                    assert_eq!(
+                        engine.with_smc_tracker(|tracker| tracker.requires_code_validation(base)),
+                        Some(true)
+                    );
+                }
+                assert_eq!(
+                    guest.gpr[Gpr::Rax.index()],
+                    expected,
+                    "block_limit={block_limit}, iterations={iterations}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn smc_retries_restored_writes_and_preserves_guest_mprotect() {
+        let mode = GuestMode::X86_64;
+        let process = LinuxProcess::new(mode);
+        let size = process.host_page_size();
+        let base = process
+            .map_anonymous(
+                None,
+                size,
+                MappingPerms::READ | MappingPerms::WRITE | MappingPerms::EXEC,
+                None,
+            )
+            .unwrap_or_else(|err| panic!("code mapping failed: {err}"));
+        process
+            .write_memory(base, &[0xb8, 7, 0, 0, 0, 0xc3])
+            .unwrap_or_else(|err| panic!("write code: {err}"));
+        let store = process
+            .map_anonymous(
+                None,
+                size,
+                MappingPerms::READ | MappingPerms::WRITE | MappingPerms::EXEC,
+                None,
+            )
+            .unwrap_or_else(|err| panic!("writer mapping failed: {err}"));
+        process
+            .write_memory(store, &[0x89, 0x07, 0xf4])
+            .unwrap_or_else(|err| panic!("write store: {err}"));
+        let runtime = test_runtime(process.clone());
+        let mut runner = test_runner(&runtime, process.clone());
+        let engine = runtime.engine();
+        let publish = || {
+            engine
+                .resolve_block(runtime::compile::CompileRequest::new(base))
+                .unwrap_or_else(|err| panic!("publish: {err:?}"));
+        };
+        let address = base + 0x808;
+        let write = |runner: &mut LinuxProcessRunner<'_, LinuxBackend>| {
+            let mut guest = GuestContext::default();
+            guest.gpr[Gpr::Rdi.index()] = address;
+            guest.gpr[Gpr::Rax.index()] = 7;
+            guest.rip = store;
+            runner
+                .run_debug_single_step(&mut guest)
+                .unwrap_or_else(|err| panic!("translated store: {err:?}"))
+        };
+        publish();
+        assert!(matches!(write(&mut runner), LinuxRunState::Stopped(_)));
+        let mut bytes = [0; 4];
+        process
+            .read_memory(address, &mut bytes)
+            .unwrap_or_else(|err| panic!("read data: {err:?}"));
+        assert_eq!(u32::from_le_bytes(bytes), 7);
+        for recompile in [false, true] {
+            publish();
+            assert!(engine.has_smc_write_guard(address));
+            engine.invalidate_guest_range(base, base + 6);
+            if recompile {
+                publish();
+            }
+            assert_eq!(engine.has_smc_write_guard(address), recompile);
+            assert!(
+                runner
+                    .thread_engine
+                    .resolve_write_fault(address, || panic!("unexpected wait"))
+            );
+            assert!(runner.thread_engine.code_write_retry_pending());
+            runner
+                .thread_engine
+                .pending_code_write()
+                .complete_instruction_retry();
+            process
+                .write_memory(address, &[42])
+                .unwrap_or_else(|err| panic!("data write: {err}"));
+        }
+        publish();
+        let mut guest = GuestContext::default();
+        guest.gpr[Gpr::Rax.index()] = X64Sysno::mprotect.nr();
+        guest.gpr[Gpr::Rdi.index()] = base;
+        guest.gpr[Gpr::Rsi.index()] = size;
+        guest.gpr[Gpr::Rdx.index()] = abi::PROT_READ as u64;
+        let pin = runner.apply_pre_syscall_cache_invalidation(mode, &guest);
+        assert!(engine.smc_protect_pending(address));
+        publish();
+        assert!(!engine.has_smc_write_guard(address));
+        runner.syscall_dispatcher.dispatch(
+            mode,
+            runner.thread_engine.frontend_thread_mut(),
+            &mut guest,
+        );
+        runner.apply_cache_invalidation(pin);
+        assert_eq!(guest.gpr[Gpr::Rax.index()], 0);
+        assert!(!engine.smc_protect_pending(address));
+        for cause in [
+            ExceptionCause::MemoryProtection,
+            ExceptionCause::MemoryUnmapped,
+        ] {
+            if cause == ExceptionCause::MemoryUnmapped {
+                process
+                    .unmap(base, size)
+                    .unwrap_or_else(|err| panic!("unmap: {err}"));
+            }
+            let LinuxRunState::Fault(result) = write(&mut runner) else {
+                panic!("denied store completed");
+            };
+            assert_eq!(result.exit_record.arg0, address);
+            assert_eq!(
+                result
+                    .synchronous_fault
+                    .and_then(|fault| fault.exception_cause()),
+                Some(cause)
+            );
+            assert!(!runner.thread_engine.code_write_retry_pending());
+        }
+    }
+
+    #[test]
+    fn arch_prctl_controls_translated_cpuid() {
+        let process = LinuxProcess::new(GuestMode::X86_64);
+        let page = process.host_page_size();
+        let syscall_rip = process
+            .map_anonymous(
+                None,
+                page * 2,
+                MappingPerms::READ | MappingPerms::WRITE | MappingPerms::EXEC,
+                None,
+            )
+            .unwrap_or_else(|err| panic!("map guest memory: {err}"));
+        let cpuid_rip = syscall_rip + 2;
+        process
+            .write_memory(syscall_rip, &[0x0f, 0x05, 0x0f, 0xa2, 0xcc])
+            .unwrap_or_else(|err| panic!("write guest code: {err}"));
+        process.set_signal_action(
+            abi::SIGSEGV,
+            abi::GuestSigAction {
+                handler: syscall_rip,
+                flags: libc::SA_SIGINFO as u64,
+                restorer: cpuid_rip + 2,
+                ..Default::default()
+            },
+        );
+        let runtime = test_runtime(process.clone());
+        let mut runner = runtime.new_runner();
+        let set_cpuid = |runner: &mut LinuxProcessRunner<'_, LinuxBackend>, arg| {
+            let mut guest = GuestContext::default();
+            guest.gpr[Gpr::Rax.index()] = X64Sysno::arch_prctl.nr();
+            guest.gpr[Gpr::Rdi.index()] = 0x1012;
+            guest.gpr[Gpr::Rsi.index()] = arg;
+            guest.rip = syscall_rip;
+            let state = runner
+                .run_debug_single_step(&mut guest)
+                .unwrap_or_else(|err| panic!("arch_prctl: {err:?}"));
+            assert!(matches!(state, LinuxRunState::Stopped(_)));
+            assert_eq!(guest.rip, cpuid_rip);
+            assert_eq!(guest.gpr[Gpr::Rax.index()], 0);
+        };
+        let check_enabled = |runner: &mut LinuxProcessRunner<'_, LinuxBackend>| {
+            let mut guest = GuestContext::default();
+            guest.gpr[Gpr::Rax.index()] = 0;
+            guest.rip = cpuid_rip;
+            let state = runner
+                .run_debug_single_step(&mut guest)
+                .unwrap_or_else(|err| panic!("cpuid: {err:?}"));
+            assert!(matches!(state, LinuxRunState::Stopped(_)));
+            assert_eq!(guest.rip, cpuid_rip + 2);
+            let leaf = runtime.cpuid_table().run(0, 0);
+            assert_eq!(guest.gpr[Gpr::Rax.index()], u64::from(leaf.eax));
+            assert_eq!(guest.gpr[Gpr::Rbx.index()], u64::from(leaf.ebx));
+            assert_eq!(guest.gpr[Gpr::Rcx.index()], u64::from(leaf.ecx));
+            assert_eq!(guest.gpr[Gpr::Rdx.index()], u64::from(leaf.edx));
+        };
+
+        check_enabled(&mut runner);
+        set_cpuid(&mut runner, 0);
+        let mut guest = GuestContext::default();
+        guest.gpr[Gpr::Rax.index()] = 0xaaaa_aaaa_0000_0001;
+        guest.gpr[Gpr::Rbx.index()] = 0xbbbb_bbbb_0000_0002;
+        guest.gpr[Gpr::Rcx.index()] = 0xcccc_cccc_0000_0003;
+        guest.gpr[Gpr::Rdx.index()] = 0xdddd_dddd_0000_0004;
+        guest.gpr[Gpr::Rsp.index()] = syscall_rip + page * 2;
+        guest.rip = cpuid_rip;
+        let before = guest.gpr;
+        for (flags, debug) in [(0, false), (RFLAGS_TF, false), (0, true)] {
+            guest.set_rflags(0x202 | flags);
+            let state = runner
+                .run_until_event_inner(&mut guest, debug)
+                .unwrap_or_else(|err| panic!("faulting cpuid: {err:?}"));
+            let LinuxRunState::Fault(result) = state else {
+                panic!("expected #GP, got {state:?}");
+            };
+            assert_eq!(guest.rip, cpuid_rip);
+            assert_eq!(guest.gpr, before);
+            assert_eq!(
+                result.exit_record,
+                ExitRecord::with_tag_rip(ExitTag::Trap, cpuid_rip)
+            );
+            assert_eq!(
+                result.synchronous_fault,
+                Some(SynchronousFault::exception_with_code(TrapVector::Gp, 0))
+            );
+
+            let delivery =
+                signal::deliver_fault(&process, runner.thread_mut(), &mut guest, &result)
+                    .unwrap_or_else(|err| panic!("deliver cpuid fault: {err}"));
+            assert_eq!(delivery, signal::FaultDelivery::Delivered);
+            let mut siginfo = [0_u8; 24];
+            process
+                .read_memory(guest.gpr[Gpr::Rsi.index()], &mut siginfo)
+                .unwrap_or_else(|err| panic!("read siginfo: {err:?}"));
+            assert_eq!(siginfo[0..4], abi::SIGSEGV.to_le_bytes());
+            assert_eq!(siginfo[8..12], 0x80_u32.to_le_bytes());
+            assert_eq!(siginfo[16..24], 0_u64.to_le_bytes());
+            guest.gpr[Gpr::Rsp.index()] += 8;
+            signal::restore_from_rt_sigreturn(&process, runner.thread_mut(), &mut guest)
+                .unwrap_or_else(|err| panic!("restore cpuid fault: {err}"));
+            assert_eq!(guest.rip, cpuid_rip);
+            assert_eq!(guest.gpr, before);
+        }
+        set_cpuid(&mut runner, 1);
+        check_enabled(&mut runner);
     }
 
     #[test]

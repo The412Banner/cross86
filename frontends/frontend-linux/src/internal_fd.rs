@@ -183,11 +183,10 @@ pub(crate) fn is_proc_self_fd_dir(fd: i32) -> bool {
     }
     if let Some(split) = after_pid.iter().position(|&b| b == b'/') {
         let (pid_part, tail) = after_pid.split_at(split);
-        if parse_decimal_u64(pid_part) == Some(my_pid) {
-            if let Some(tid_part) = tail.strip_prefix(b"/task/") {
+        if parse_decimal_u64(pid_part) == Some(my_pid)
+            && let Some(tid_part) = tail.strip_prefix(b"/task/") {
                 return parse_decimal_u64(tid_part).is_some();
             }
-        }
     }
     false
 }

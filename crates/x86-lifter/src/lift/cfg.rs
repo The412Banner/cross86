@@ -3,7 +3,6 @@ use alloc::vec::Vec;
 use aarch64_ir::{ExitReason, GuestMode, SyscallAbi};
 use iced_x86::{FlowControl, Mnemonic};
 
-use crate::support::instruction_class;
 use crate::{InstClass, LiftError, SegmentStackSem};
 
 use super::SoftwareInterruptAbi;
@@ -42,8 +41,7 @@ impl<'a> Cfg<'a> {
             software_interrupt_abi,
             flows: Vec::with_capacity(blocks.len()),
         };
-        for block_index in 0..blocks.len() {
-            let block = blocks[block_index];
+        for (block_index, &block) in blocks.iter().enumerate() {
             let block_flow = flow(block, block_index, &cfg)?;
             cfg.flows.push(block_flow);
         }
@@ -165,7 +163,7 @@ fn flow(block: DecodedBlock<'_>, block_index: usize, cfg: &Cfg<'_>) -> Result<Fl
             transfer: Transfer::None,
         });
     }
-    Ok(match instruction_class(last.code()) {
+    Ok(match cfg.software_interrupt_abi.instruction_class(last) {
         InstClass::PopFlags => Flow::Jump {
             target: Target::Exit {
                 reason: ExitReason::StateChange,
@@ -420,6 +418,13 @@ pub(super) fn divide_size(
 }
 
 fn direct_target(cfg: &Cfg<'_>, block: usize, rip: u64) -> Target {
+    let exit = Target::Exit {
+        reason: ExitReason::Direct,
+        value: ExitValue::Guest(rip),
+    };
+    if cfg.blocks[block].exits_at_fallthrough(rip) {
+        return exit;
+    }
     let next = cfg.blocks.get(block + 1).and_then(|block| block.start());
     match next
         .filter(|&next| next == rip)
@@ -427,10 +432,7 @@ fn direct_target(cfg: &Cfg<'_>, block: usize, rip: u64) -> Target {
         .or_else(|| cfg.find(rip))
     {
         Some(block) => Target::Block(block),
-        None => Target::Exit {
-            reason: ExitReason::Direct,
-            value: ExitValue::Guest(rip),
-        },
+        None => exit,
     }
 }
 
@@ -454,6 +456,67 @@ mod tests {
     use iced_x86::{Decoder, DecoderOptions};
 
     use super::*;
+    use crate::lift::BlockEntry;
+
+    #[test]
+    fn external_fallthrough_exits_even_when_the_next_block_is_primary() -> Result<(), LiftError> {
+        let bytes = [0x89, 0x03, 0xeb, 0xfc];
+        let mut decoder = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::AMD);
+        let store = [decoder.decode()];
+        let jump = [decoder.decode()];
+        let blocks = [
+            DecodedBlock::new(&store, BlockEntry::Internal).with_external_fallthrough(true),
+            DecodedBlock::new(&jump, BlockEntry::Primary),
+        ];
+        let cfg = Cfg::build(&blocks, GuestMode::X86_64, SoftwareInterruptAbi::Linux)?;
+        assert!(matches!(
+            cfg.flow(0)?,
+            Flow::Jump {
+                target: Target::Exit {
+                    reason: ExitReason::Direct,
+                    value: ExitValue::Guest(0x1002),
+                },
+                transfer: Transfer::None,
+            }
+        ));
+        assert!(matches!(
+            cfg.flow(1)?,
+            Flow::Jump {
+                target: Target::Block(0),
+                ..
+            }
+        ));
+        let mut polls = [false; 2];
+        cfg.mark_loop_polls(&mut polls);
+        assert_eq!(polls, [true, false]);
+        Ok(())
+    }
+
+    #[test]
+    fn external_fallthrough_keeps_distinct_taken_targets_internal() -> Result<(), LiftError> {
+        for opcode in [0x75, 0xe2] {
+            let bytes = [opcode, 0xfe, 0xc3];
+            let mut decoder = Decoder::with_ip(64, &bytes, 0x1000, DecoderOptions::AMD);
+            let branch = [decoder.decode()];
+            let ret = [decoder.decode()];
+            let blocks = [
+                DecodedBlock::new(&branch, BlockEntry::Primary).with_external_fallthrough(true),
+                DecodedBlock::new(&ret, BlockEntry::Alternate),
+            ];
+            let cfg = Cfg::build(&blocks, GuestMode::X86_64, SoftwareInterruptAbi::Linux)?;
+            assert!(matches!(
+                cfg.flow(0)?,
+                Flow::Branch {
+                    taken: Target::Block(0),
+                    skipped: Target::Exit {
+                        reason: ExitReason::Direct,
+                        value: ExitValue::Guest(0x1002),
+                    },
+                }
+            ));
+        }
+        Ok(())
+    }
 
     #[test]
     fn windows_int2e_uses_software_interrupt_syscall_semantics() {
@@ -475,6 +538,29 @@ mod tests {
                     },
                 } if abi == expected_abi && transfer_abi == expected_abi
             ));
+        }
+    }
+
+    #[test]
+    fn int81_traps_on_linux_and_other_vectors_still_trap_on_windows() {
+        for mode in [GuestMode::X86, GuestMode::X86_64] {
+            for (abi, vector) in [
+                (SoftwareInterruptAbi::Linux, 0x81),
+                (SoftwareInterruptAbi::Windows, 0x80),
+                (SoftwareInterruptAbi::Windows, 0x82),
+            ] {
+                let flow = decode_flow(mode, abi, &[0xcd, vector]);
+                assert!(matches!(
+                    flow,
+                    Flow::Jump {
+                        target: Target::Exit {
+                            reason: ExitReason::Trap(TrapKind::GeneralProtection { error_code }),
+                            value: ExitValue::Guest(0x1000),
+                        },
+                        transfer: Transfer::None,
+                    } if error_code == (u16::from(vector) << 3) | 2
+                ));
+            }
         }
     }
 
@@ -540,6 +626,8 @@ mod tests {
             (&[0xcc][..], TrapKind::Breakpoint, 0x1001),
             (&[0xf1][..], TrapKind::Debug, 0x1001),
             (&[0x0f, 0x0b][..], TrapKind::InvalidOpcode, 0x1000),
+            (&[0x0f, 0x01, 0xc1][..], TrapKind::InvalidOpcode, 0x1000),
+            (&[0x0f, 0x01, 0xd9][..], TrapKind::InvalidOpcode, 0x1000),
         ] {
             let flow = decode_flow(GuestMode::X86_64, SoftwareInterruptAbi::Windows, bytes);
             assert!(matches!(

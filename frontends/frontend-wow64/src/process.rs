@@ -1,13 +1,12 @@
 use alloc::sync::Arc;
-use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use backend_aarch64::Aarch64Backend;
 use backend_aarch64::cpuid::CpuidTable;
 use runtime::Engine;
 use runtime::code::CodeHeap;
 use runtime::frontend::{CacheDomain, EnvironmentId, GuestMode};
-use spin::{Mutex, Once};
+use spin::Once;
+use windows_aarch64::threads::ThreadRegistry;
 
 use crate::bnet::BnetForceX86;
 use crate::cpu::{ProcessorInfo, host_features};
@@ -29,14 +28,7 @@ pub struct Process {
     pub unix_dispatcher: Option<unsafe extern "C" fn(u64, u32, *mut core::ffi::c_void) -> u64>,
     pub bnet_force_x86: BnetForceX86,
     pub hardware_tso: bool,
-    terminating: AtomicBool,
-    threads: Mutex<Vec<ThreadRecord>>,
-}
-
-struct ThreadRecord {
-    id: usize,
-    control: Arc<ThreadControl>,
-    state: usize,
+    threads: ThreadRegistry<ThreadControl>,
 }
 
 static PROCESS: Once<Process> = Once::new();
@@ -95,8 +87,7 @@ pub fn initialize() -> &'static Process {
             unix_dispatcher: ntdll::unix_call_dispatcher(),
             bnet_force_x86,
             hardware_tso: options.use_hardware_tso,
-            terminating: AtomicBool::new(false),
-            threads: Mutex::new(Vec::new()),
+            threads: ThreadRegistry::with_capacity(0),
         }
     })
 }
@@ -113,63 +104,37 @@ impl Process {
         state: *mut ThreadState,
     ) -> bool {
         self.reap_threads();
-        let mut threads = self.threads.lock();
-        if self.terminating.load(Ordering::Acquire) || threads.iter().any(|thread| thread.id == id)
-        {
-            return false;
-        }
-        threads.push(ThreadRecord {
-            id,
-            control,
-            state: state as usize,
-        });
-        true
+        self.threads.register(id, state as usize, control)
     }
 
     pub fn reap_threads(&self) {
-        let mut exited = Vec::new();
-        {
-            let mut threads = self.threads.lock();
-            let mut index = 0;
-            while index < threads.len() {
-                if threads[index].control.has_exited(0) {
-                    exited.push(threads.swap_remove(index));
-                } else {
-                    index += 1;
-                }
-            }
-        }
-        for thread in exited {
-            // The native thread object is signaled after its last frame exits.
-            unsafe {
-                drop(alloc::boxed::Box::from_raw(
-                    thread.state as *mut ThreadState,
-                ))
-            };
-        }
+        self.threads.reap(
+            |control| control.has_exited(0),
+            |state| unsafe { drop(alloc::boxed::Box::from_raw(state as *mut ThreadState)) },
+        );
     }
 
     pub fn thread_control(&self, id: usize) -> Option<Arc<ThreadControl>> {
-        let threads = self.threads.lock();
-        threads
-            .iter()
-            .find(|thread| thread.id == id)
-            .map(|thread| Arc::clone(&thread.control))
+        self.threads.control(id)
     }
 
     pub fn begin_termination(&self) {
-        let _threads = self.threads.lock();
-        self.terminating.store(true, Ordering::Release);
+        self.threads.begin_termination(
+            ntdll::current_thread_id(),
+            |control| control.has_exited(0),
+            ThreadControl::suspend_for_termination,
+        );
     }
 
     pub fn finish_termination(&self) {
-        self.begin_termination();
-        self.reap_threads();
-        self.engine.invalidate_all();
+        if self.threads.finish_termination() {
+            self.reap_threads();
+            self.engine.invalidate_all();
+        }
     }
 
     #[must_use]
     pub fn accepting_threads(&self) -> bool {
-        !self.terminating.load(Ordering::Acquire)
+        self.threads.accepting_threads()
     }
 }

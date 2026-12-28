@@ -19,6 +19,6 @@ pub use lift::{
 };
 pub use semantics::{near_return_stack_increment, near_return_type};
 pub use support::{
-    DecodeInfo, classify_decode, ends_block, is_next_ip_branch, supports_code, supports_in_mode,
-    supports_instruction,
+    DecodeInfo, classify_decode, classify_decode_with_abi, ends_block, is_next_ip_branch,
+    supports_code, supports_in_mode, supports_instruction,
 };

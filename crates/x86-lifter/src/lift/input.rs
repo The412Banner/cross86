@@ -47,6 +47,7 @@ pub struct DecodedBlock<'a> {
     memory_orders: &'a [MemoryOrder],
     inlined_call: Option<&'a InlinedCall<'a>>,
     entry: BlockEntry,
+    external_fallthrough: bool,
 }
 
 pub(super) const fn is_near_branch(kind: OpKind) -> bool {
@@ -59,12 +60,7 @@ pub(super) const fn is_near_branch(kind: OpKind) -> bool {
 impl<'a> DecodedBlock<'a> {
     #[must_use]
     pub const fn new(instructions: &'a [Instruction], entry: BlockEntry) -> Self {
-        Self {
-            instructions,
-            memory_orders: &[],
-            inlined_call: None,
-            entry,
-        }
+        Self::with_memory_orders(instructions, &[], entry)
     }
 
     #[must_use]
@@ -78,7 +74,22 @@ impl<'a> DecodedBlock<'a> {
             memory_orders,
             inlined_call: None,
             entry,
+            external_fallthrough: false,
         }
+    }
+
+    #[must_use]
+    pub const fn with_external_fallthrough(mut self, external: bool) -> Self {
+        self.external_fallthrough = external;
+        self
+    }
+
+    pub(super) fn exits_at_fallthrough(self, rip: u64) -> bool {
+        self.external_fallthrough
+            && self
+                .instructions
+                .last()
+                .is_some_and(|last| last.next_ip() == rip)
     }
 
     #[must_use]

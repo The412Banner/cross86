@@ -75,7 +75,7 @@ const MAX_INLINE_PATCH_WORDS: usize = 32;
 // The tagged patch pointer precedes three miss instructions and the 12-byte record.
 
 const _: () = assert!(CALLRET_STACK_ENTRY_SIZE == 16);
-const _: () = assert!(GuestContextLayout::RET_CACHE_PTR % 8 == 0);
+const _: () = assert!(GuestContextLayout::RET_CACHE_PTR.is_multiple_of(8));
 const _: () = assert!(GuestContextLayout::RET_CACHE_MASK == GuestContextLayout::RET_CACHE_PTR + 8);
 const _: () = assert!(GuestContextLayout::RET_CACHE_PTR / 8 < 64);
 const _: () = assert!(GuestContextLayout::GPR_BASE / 8 + 14 < 64);
@@ -1574,6 +1574,9 @@ impl RuntimeAbi {
         }
         if features.contains(HostFeatures::AFP) {
             codegen_features = codegen_features.union(Aarch64Features::AFP);
+            if features.contains(HostFeatures::AVOID_NEP_FALSE_DEP) {
+                codegen_features = codegen_features.union(Aarch64Features::AVOID_NEP_FALSE_DEP);
+            }
             // ARMv8.7 FEAT_RPRES 12-bit FRECPE/FRSQRTE precision is only active
             // when FPCR.AH == 1 (controlled by FEAT_AFP). Without AFP, hardware
             // returns 8-bit estimates that violate x86 RCPPS/RSQRTPS accuracy.
@@ -1583,6 +1586,9 @@ impl RuntimeAbi {
         }
         if features.contains(HostFeatures::NATIVE_RNG) {
             codegen_features = codegen_features.union(Aarch64Features::RNG);
+        }
+        if features.contains(HostFeatures::AVOID_RNDRRS) {
+            codegen_features = codegen_features.union(Aarch64Features::AVOID_RNDRRS);
         }
         if features.contains(HostFeatures::CACHE_MAINTENANCE) {
             codegen_features = codegen_features.union(Aarch64Features::CACHE_MAINTENANCE);

@@ -637,6 +637,7 @@ define_syscall_numbers! {
         preadv2 = 378,
         pwritev2 = 379,
         statx = 383,
+        arch_prctl = 384,
         rseq = 386,
         clock_gettime64 = 403,
         clock_getres_time64 = 406,

@@ -30,6 +30,7 @@ pub(crate) mod hints {
     pub(crate) const ALIAS: u32 = 1 << 14;
     pub(crate) const SHIFT: u32 = 1 << 15;
     pub(crate) const SIGNED_SHIFT_RIGHT: u32 = 1 << 16;
+    pub(crate) const REVERSE_DWORDS: u32 = 1 << 17;
 
     pub(crate) const OPCODE_HINTS: [u32; Opcode::COUNT] = {
         let mut table = [0_u32; Opcode::COUNT];

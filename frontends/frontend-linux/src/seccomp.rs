@@ -1,7 +1,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cmp;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use runtime::sync::SpinMutex;
 
@@ -94,7 +94,8 @@ pub(crate) struct SeccompThreadStateHandle {
 #[derive(Debug)]
 struct SeccompThreadShared {
     state: SpinMutex<SeccompThreadState>,
-    filter_count: AtomicUsize,
+    pending_host_no_new_privs: AtomicBool,
+    dispatch_required: AtomicBool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -140,17 +141,17 @@ pub(crate) enum SeccompDecision {
 impl Default for SeccompThreadStateHandle {
     fn default() -> Self {
         Self {
-            inner: Arc::new(SeccompThreadShared::new(SeccompThreadState::default())),
+            inner: Arc::new(SeccompThreadShared::new(Default::default(), false)),
         }
     }
 }
 
 impl SeccompThreadShared {
-    fn new(state: SeccompThreadState) -> Self {
-        let filter_count = state.filters.len();
+    fn new(state: SeccompThreadState, pending: bool) -> Self {
         Self {
+            dispatch_required: AtomicBool::new(pending || !state.filters.is_empty()),
+            pending_host_no_new_privs: AtomicBool::new(pending),
             state: SpinMutex::new(state),
-            filter_count: AtomicUsize::new(filter_count),
         }
     }
 }
@@ -158,8 +159,10 @@ impl SeccompThreadShared {
 impl SeccompThreadStateHandle {
     #[must_use]
     pub(crate) fn fork_from_parent(&self) -> Self {
+        let state = self.inner.state.lock();
+        let pending = self.pending_host_no_new_privs();
         Self {
-            inner: Arc::new(SeccompThreadShared::new(self.inner.state.lock().clone())),
+            inner: Arc::new(SeccompThreadShared::new(state.clone(), pending)),
         }
     }
 
@@ -169,7 +172,35 @@ impl SeccompThreadStateHandle {
     }
 
     pub(crate) fn set_no_new_privs(&self) {
-        self.inner.state.lock().no_new_privs = true;
+        let mut state = self.inner.state.lock();
+        state.no_new_privs = true;
+        self.inner
+            .pending_host_no_new_privs
+            .store(false, Ordering::Release);
+        self.inner
+            .dispatch_required
+            .store(!state.filters.is_empty(), Ordering::Release);
+    }
+
+    #[must_use]
+    pub(crate) fn pending_host_no_new_privs(&self) -> bool {
+        self.inner.pending_host_no_new_privs.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub(crate) fn take_pending_host_no_new_privs(&self) -> bool {
+        self.pending_host_no_new_privs()
+            && self
+                .inner
+                .pending_host_no_new_privs
+                .swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn restore_pending_host_no_new_privs(&self) {
+        self.inner
+            .pending_host_no_new_privs
+            .store(true, Ordering::Release);
+        self.inner.dispatch_required.store(true, Ordering::Release);
     }
 
     #[must_use]
@@ -187,10 +218,19 @@ impl SeccompThreadStateHandle {
     }
 
     pub(crate) fn replace_with(&self, state: &SeccompThreadState) {
-        *self.inner.state.lock() = state.clone();
+        let mut current = self.inner.state.lock();
+        let had_no_new_privs = current.no_new_privs;
+        *current = state.clone();
+        current.no_new_privs |= had_no_new_privs;
+        if state.no_new_privs && !had_no_new_privs {
+            self.inner
+                .pending_host_no_new_privs
+                .store(true, Ordering::Release);
+        }
+        let required = !current.filters.is_empty() || self.pending_host_no_new_privs();
         self.inner
-            .filter_count
-            .store(state.filters.len(), Ordering::Release);
+            .dispatch_required
+            .store(required, Ordering::Release);
     }
 
     pub(crate) fn install_filter(
@@ -216,22 +256,16 @@ impl SeccompThreadStateHandle {
             program,
             should_log: flags & FILTER_FLAG_LOG != 0,
         });
-        self.inner
-            .filter_count
-            .store(state.filters.len(), Ordering::Release);
+        self.inner.dispatch_required.store(true, Ordering::Release);
         Ok(state.clone())
     }
 
     #[must_use]
-    pub(crate) fn filters_installed(&self) -> bool {
-        self.inner.filter_count.load(Ordering::Acquire) != 0
+    pub(crate) fn needs_dispatch(&self) -> bool {
+        self.inner.dispatch_required.load(Ordering::Acquire)
     }
 
     pub(crate) fn evaluate(&self, data: SeccompData) -> SeccompDecision {
-        if !self.filters_installed() {
-            return SeccompDecision::Allow;
-        }
-
         let state = self.inner.state.lock();
         if state.filters.is_empty() {
             return SeccompDecision::Allow;
@@ -525,5 +559,68 @@ fn decision_from_result(result: u32) -> SeccompDecision {
         RET_KILL_THREAD => SeccompDecision::KillThread,
         RET_KILL_PROCESS => SeccompDecision::KillProcess,
         _ => SeccompDecision::KillProcess,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tsync_queues_host_no_new_privs_once() {
+        let installer = SeccompThreadStateHandle::default();
+        let sibling = SeccompThreadStateHandle::default();
+        assert!(!sibling.take_pending_host_no_new_privs());
+        installer.set_no_new_privs();
+        let state = installer.snapshot();
+        sibling.replace_with(&state);
+        sibling.replace_with(&state);
+        assert!(sibling.no_new_privs());
+        assert!(sibling.needs_dispatch());
+        assert!(sibling.take_pending_host_no_new_privs());
+        assert!(!sibling.take_pending_host_no_new_privs());
+        sibling.restore_pending_host_no_new_privs();
+        assert!(sibling.take_pending_host_no_new_privs());
+        sibling.set_no_new_privs();
+        sibling.replace_with(&state);
+        assert!(!sibling.take_pending_host_no_new_privs());
+        assert!(!installer.take_pending_host_no_new_privs());
+    }
+
+    #[test]
+    fn explicit_no_new_privs_clears_pending_and_survives_tsync() {
+        let installer = SeccompThreadStateHandle::default();
+        installer.set_no_new_privs();
+        let sibling = SeccompThreadStateHandle::default();
+        sibling.replace_with(&installer.snapshot());
+        sibling.set_no_new_privs();
+        assert!(!sibling.take_pending_host_no_new_privs());
+        sibling.replace_with(&installer.snapshot());
+        assert!(!sibling.take_pending_host_no_new_privs());
+    }
+
+    #[test]
+    fn fork_inherits_host_no_new_privs_sync_state_independently() {
+        let parent = SeccompThreadStateHandle::default();
+        let child = parent.fork_from_parent();
+        assert!(!child.no_new_privs());
+        assert!(!child.take_pending_host_no_new_privs());
+
+        let installer = SeccompThreadStateHandle::default();
+        installer.set_no_new_privs();
+        parent.replace_with(&installer.snapshot());
+        let child = parent.fork_from_parent();
+        assert!(child.no_new_privs());
+        assert!(child.needs_dispatch());
+        assert!(child.take_pending_host_no_new_privs());
+        assert!(!child.take_pending_host_no_new_privs());
+        assert!(parent.take_pending_host_no_new_privs());
+
+        parent.set_no_new_privs();
+        let child = parent.fork_from_parent();
+        assert!(child.no_new_privs());
+        assert!(!child.take_pending_host_no_new_privs());
+        child.replace_with(&installer.snapshot());
+        assert!(!child.take_pending_host_no_new_privs());
     }
 }

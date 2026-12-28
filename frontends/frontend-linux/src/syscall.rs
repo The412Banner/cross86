@@ -72,6 +72,8 @@ const ARCH_SET_GS: u64 = 0x1001;
 const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_GET_FS: u64 = 0x1003;
 const ARCH_GET_GS: u64 = 0x1004;
+const ARCH_GET_CPUID: u64 = 0x1011;
+const ARCH_SET_CPUID: u64 = 0x1012;
 const MODIFY_LDT_READ: u64 = 0;
 const MODIFY_LDT_WRITE_LEGACY: u64 = 1;
 const MODIFY_LDT_READ_DEFAULT: u64 = 2;
@@ -767,8 +769,8 @@ impl LinuxSyscallDispatcher {
             writefds.commit(&self.process)?;
             exceptfds.commit(&self.process)?;
         }
-        if let Some(remaining) = timeout {
-            if result.is_ok() || result == Err(abi::EINTR) {
+        if let Some(remaining) = timeout
+            && (result.is_ok() || result == Err(abi::EINTR)) {
                 write_guest_pod(
                     &self.process,
                     timeout_addr,
@@ -778,7 +780,6 @@ impl LinuxSyscallDispatcher {
                     },
                 )?;
             }
-        }
         result
     }
 
@@ -1290,14 +1291,13 @@ impl LinuxSyscallDispatcher {
                     status
                 };
                 let waiter_pid = hostcalls::getpid();
-                if pid > 0 && !snap::is_traced(&self.process, pid as u64) {
-                    if let Some(stashed) = snap::take_wait_status(&self.process, pid as u64) {
+                if pid > 0 && !snap::is_traced(&self.process, pid as u64)
+                    && let Some(stashed) = snap::take_wait_status(&self.process, pid as u64) {
                         unsafe {
                             *status = stashed;
                         }
                         return Ok(pid);
                     }
-                }
                 loop {
                     let waited = hostcalls::wait4(pid, status, options, rusage)?;
                     if waited <= 0 {
@@ -1746,7 +1746,7 @@ impl LinuxSyscallDispatcher {
         thread: &mut LinuxThread,
         guest: &mut GuestContext,
     ) -> Result<signal::SignalRestore, i32> {
-        let result = signal::restore_from_rt_sigreturn(&self.process, thread, guest).map_err(
+        signal::restore_from_rt_sigreturn(&self.process, thread, guest).map_err(
             |err| match err {
                 signal::SignalFrameError::MemoryRead(_)
                 | signal::SignalFrameError::InvalidFrame => ERRNO_EFAULT,
@@ -1755,8 +1755,7 @@ impl LinuxSyscallDispatcher {
                 | signal::SignalFrameError::MissingFault
                 | signal::SignalFrameError::MissingRestorer { .. } => ERRNO_EINVAL,
             },
-        );
-        result
+        )
     }
 
     fn dispatch_kill(
@@ -2056,6 +2055,13 @@ impl LinuxSyscallDispatcher {
         }
     }
 
+    fn set_host_no_new_privs(thread: &LinuxThread) -> Result<i32, i32> {
+        #[cfg(target_os = "linux")]
+        hostcalls::prctl(seccomp::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)?;
+        thread.seccomp_ref().set_no_new_privs();
+        Ok(0)
+    }
+
     fn dispatch_seccomp_filter(
         &self,
         thread: &mut LinuxThread,
@@ -2063,7 +2069,15 @@ impl LinuxSyscallDispatcher {
         next_rip: u64,
         data: SeccompData,
     ) -> Option<LinuxSyscallOutcome> {
-        match thread.seccomp_ref().evaluate(data) {
+        let seccomp = thread.seccomp_ref();
+        if seccomp.take_pending_host_no_new_privs()
+            && let Err(errno) = Self::set_host_no_new_privs(thread)
+        {
+            seccomp.restore_pending_host_no_new_privs();
+            write_guest_result(guest, Err::<u64, _>(errno));
+            return Some(LinuxSyscallOutcome::Continue);
+        }
+        match seccomp.evaluate(data) {
             SeccompDecision::Allow => None,
             SeccompDecision::Errno(errno) => {
                 write_guest_result(guest, Err::<u64, _>(errno));
@@ -2406,38 +2420,40 @@ impl LinuxSyscallDispatcher {
 
     fn handle_arch_prctl(
         &self,
+        mode: GuestMode,
         thread: &mut LinuxThread,
         guest: &mut GuestContext,
         code: u64,
         arg: u64,
-    ) -> Result<(), i32> {
-        match code {
-            ARCH_SET_FS => {
+    ) -> Result<u64, i32> {
+        match (mode, code) {
+            (_, ARCH_GET_CPUID) => return Ok(u64::from(!thread.cpuid_faulting())),
+            (_, ARCH_SET_CPUID) => thread.set_cpuid_faulting(arg == 0),
+            (GuestMode::X86_64, ARCH_SET_FS) => {
                 if !is_valid_arch_prctl_base(arg) {
                     return Err(ERRNO_EPERM);
                 }
                 thread.set_fs_base(arg);
                 guest.fs_base = arg;
-                Ok(())
             }
-            ARCH_SET_GS => {
+            (GuestMode::X86_64, ARCH_SET_GS) => {
                 if !is_valid_arch_prctl_base(arg) {
                     return Err(ERRNO_EPERM);
                 }
                 thread.set_gs_base(arg);
                 guest.gs_base = arg;
-                Ok(())
             }
-            ARCH_GET_FS => self
+            (GuestMode::X86_64, ARCH_GET_FS) => self
                 .process
                 .write_memory(arg, &thread.fs_base().to_le_bytes())
-                .map_err(map_memory_error_for_guest),
-            ARCH_GET_GS => self
+                .map_err(map_memory_error_for_guest)?,
+            (GuestMode::X86_64, ARCH_GET_GS) => self
                 .process
                 .write_memory(arg, &thread.gs_base().to_le_bytes())
-                .map_err(map_memory_error_for_guest),
-            _ => Err(ERRNO_EINVAL),
+                .map_err(map_memory_error_for_guest)?,
+            _ => return Err(ERRNO_EINVAL),
         }
+        Ok(0)
     }
 
     fn handle_modify_ldt(
@@ -2693,15 +2709,13 @@ impl LinuxSyscallDispatcher {
                 if arg2 != 1 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
                     return Err(ERRNO_EINVAL);
                 }
-                hostcalls::prctl(seccomp::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)?;
-                thread.seccomp().set_no_new_privs();
-                Ok(0)
+                Self::set_host_no_new_privs(thread)
             }
             seccomp::PR_GET_NO_NEW_PRIVS => {
                 if arg2 != 0 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
                     return Err(ERRNO_EINVAL);
                 }
-                Ok(i32::from(thread.seccomp().no_new_privs()))
+                Ok(i32::from(thread.seccomp_ref().no_new_privs()))
             }
             seccomp::PR_GET_SECCOMP => {
                 if arg2 != 0 || arg3 != 0 || arg4 != 0 || arg5 != 0 {
@@ -2776,15 +2790,14 @@ impl LinuxSyscallDispatcher {
         let program = self.read_seccomp_filter(args)?;
         seccomp::validate_program(&program)?;
 
-        if flags & seccomp::FILTER_FLAG_TSYNC != 0 {
-            if let Some(tid) = self.first_seccomp_tsync_mismatch(thread) {
+        if flags & seccomp::FILTER_FLAG_TSYNC != 0
+            && let Some(tid) = self.first_seccomp_tsync_mismatch(thread) {
                 return if flags & seccomp::FILTER_FLAG_TSYNC_ESRCH != 0 {
                     Err(ERRNO_ESRCH)
                 } else {
                     Ok(tid as i32)
                 };
             }
-        }
 
         let installed = thread.seccomp().install_filter(flags, program)?;
         if flags & seccomp::FILTER_FLAG_TSYNC != 0 {

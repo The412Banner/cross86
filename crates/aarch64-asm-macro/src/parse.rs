@@ -506,8 +506,7 @@ fn parse_operand(
                     iter.next();
                     if let Some(TokenTree::Group(g)) = iter.peek()
                         && g.delimiter() == Delimiter::Parenthesis
-                    {
-                        if let Some(TokenTree::Group(grp)) = iter.next() {
+                        && let Some(TokenTree::Group(grp)) = iter.next() {
                             let inner = grp.stream();
                             let id_str = id_clone.to_string();
                             if id_str == "Cond" {
@@ -515,7 +514,6 @@ fn parse_operand(
                             }
                             return Ok(Operand::Imm(quote::quote!(#id_clone(#inner))));
                         }
-                    }
                     if let Some(TokenTree::Punct(p)) = iter.peek()
                         && p.as_char() == ':'
                     {
@@ -703,11 +701,9 @@ fn parse_vector_suffix(
     }
     if let Some(TokenTree::Group(g)) = iter.peek()
         && g.delimiter() == Delimiter::Bracket
-    {
-        if let Some(TokenTree::Group(grp)) = iter.next() {
+        && let Some(TokenTree::Group(grp)) = iter.next() {
             lane = Some(grp.stream());
         }
-    }
     Ok(Operand::VReg { expr, arr, lane })
 }
 

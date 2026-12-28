@@ -296,19 +296,28 @@ impl<T> ParkingMutex<T> {
 
     #[must_use]
     #[inline]
-    pub fn lock(&self) -> ParkingMutexGuard<'_, T> {
-        if self
-            .state
+    pub fn try_lock(&self) -> Option<ParkingMutexGuard<'_, T>> {
+        self.state
             .compare_exchange(
                 PARKING_UNLOCKED,
                 PARKING_LOCKED,
                 Ordering::Acquire,
                 Ordering::Relaxed,
             )
-            .is_err()
-        {
-            self.lock_contended();
+            .ok()
+            .map(|_| ParkingMutexGuard {
+                mutex: self,
+                _not_send: PhantomData,
+            })
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn lock(&self) -> ParkingMutexGuard<'_, T> {
+        if let Some(guard) = self.try_lock() {
+            return guard;
         }
+        self.lock_contended();
         ParkingMutexGuard {
             mutex: self,
             _not_send: PhantomData,
