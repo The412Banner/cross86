@@ -1,14 +1,34 @@
-A build of cross86, the open-source x86 and x86-64 to ARM64 translator written in Rust by [asLody](https://github.com/asLody), with a crash fix from this fork. It runs Windows PC games on ARM64 Android devices in the same place FEX is used today.
+A build of cross86, the open-source x86 and x86-64 to ARM64 translator written in Rust by [asLody](https://github.com/asLody), brought up to date with the newest upstream code and keeping this fork's DiRT 4 crash fix. It runs Windows PC games on ARM64 Android devices in the same place FEX is used today.
 
-On a Red Magic 12 Pro in Bannerlator, God of War, DiRT 4 and Cyberpunk 2077 run, and in Cyberpunk's built-in benchmark it keeps pace with FEX once warmed up.
+This update is mostly about stability: programs that change their own code, 32-bit games, and games that close or handle errors in unusual ways.
 
-## Changes from upstream
+## New since the last build
+
+All of these come from upstream, by [asLody](https://github.com/asLody) and [yxyyds666](https://github.com/yxyyds666).
+
+**Stability**
+- Fixed race conditions when a program changes its own code while it runs.
+- Error handling in 64-bit games keeps the state of the older x87 math unit, and drops leftover frames correctly.
+- Other threads are paused before a game shuts down, and lock-ups in the 32-bit part are guarded against.
+- Unsupported virtual machine instructions are reported to the program the way a real PC does.
+
+**32-bit games**
+- AVX registers are saved and restored in full.
+- Errors are delivered through the normal Windows route.
+
+**Processor details**
+- Games see the real number of processor cores, and the core information they read is more complete.
+- A workaround for the random number instruction on Snapdragon Oryon cores.
+- A workaround for slow floating-point math on one Oryon core version.
+- Faster SHA-1 hashing.
+
+## Fix from this fork
 
 - [`fix(aarch64): resolve branches that test a forwarded constant`](https://github.com/The412Banner/cross86/commit/7c4f8fe6ffcd83c49282661e3b9b9ae2868b0fe3). DiRT 4 stopped at start with a cross86 translator error (`backend_codegen`, `InvalidValueAt`). When code stores a value and then tests it against zero, the optimiser can turn the branch into a test of a constant, which code generation had no place for. Such branches now jump straight to the right target. A regression test is included, and all unit tests pass.
 
-## Test results, 12 Dec 2026
+## Game results from the previous build (`0.1.0-7c4f8fe6`), 12 Dec 2026
 
-Red Magic 12 Pro (Snapdragon 8 Elite Gen 5, Adreno 850), Bannerlator main build, Proton 11.0 (14.1) ARM64EC, Banners-AIO Turnip driver.
+Red Magic 12 Pro (Adreno 850), Bannerlator main build, Proton 11.0 (14.1) ARM64EC, Banners-AIO Turnip driver.
 
 | Game | Result |
 |---|---|
